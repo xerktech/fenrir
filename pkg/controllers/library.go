@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"path"
 	"strconv"
@@ -22,6 +23,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/klog/v2"
 	"k8s.io/streaming/pkg/httpstream"
@@ -32,14 +34,17 @@ import (
 )
 
 const (
-	// LibraryPodName is the one Library pod per namespace.
+	// LibraryPodName is the shared library's Library pod; a User with
+	// spec.library has their own (v1alpha1types.LibraryPodNameFor).
 	LibraryPodName = v1alpha1types.LibraryPodName
 
 	libraryContainer = "library"
 	// libraryAuthSecret holds the password Selkies' nginx demands (basic
 	// auth, user libraryAuthUser) on the pod's ports. The operator's proxy
 	// adds it; nothing else knows it, so reaching the pod IP directly gets
-	// nowhere even where NetworkPolicy isn't enforced.
+	// nowhere even where NetworkPolicy isn't enforced. One per library
+	// (libraryAuthSecretFor): every desktop runs its user's code and can
+	// read its own password, which must not open another user's Library.
 	libraryAuthSecret = "direwolf-library-auth"
 	libraryAuthKey    = "password"
 	libraryAuthUser   = "abc"
@@ -210,9 +215,9 @@ func streamCapped(stream func(remotecommand.StreamOptions) error) (string, error
 type LibraryControllerOptions struct {
 	Image string
 	// HomePVC is the shared Steam home (also mounted by Steam game sessions),
-	// mounted at /config.
+	// mounted at /config. A User with spec.library has their own instead.
 	HomePVC string
-	// GamesPVC is the shared game library, mounted at GamesPath.
+	// GamesPVC is the shared game library, mounted at GamesPath; likewise.
 	GamesPVC  string
 	GamesPath string
 
@@ -223,39 +228,91 @@ type LibraryControllerOptions struct {
 
 	IdleTimeout time.Duration
 	MaxRuntime  time.Duration
+
+	// WoWAddons are the WoW addons the Library installs and keeps updated.
+	WoWAddons []WoWAddon
+	// WoWAddonsInvalid: the configured list could not be read. The pod then
+	// gets no WOW_ADDONS, and the Library leaves installed addons alone
+	// rather than read it as none and uninstall them.
+	WoWAddonsInvalid bool
 }
 
-// LibraryController owns the on-demand Library pod: it is created by a visit
+// LibraryController owns the on-demand Library pods, one per library (the
+// shared one, and each User with spec.library): a pod is created by a visit
 // to the Library page (LibraryServer), and stopped once the browser has been
 // gone for IdleTimeout (or nobody opened the page for MaxRuntime) and
 // nothing is downloading.
 //
-// The Library and game sessions are mutually exclusive (Steam's single-writer
-// lock on the shared home): the Library is not started while a Session or a
-// session pod exists, and moonlight-proxy refuses launches while the Library
-// pod exists. Both sides check, create, then check again, so two racing
-// starts can't both survive.
+// A Library and its library's game sessions are mutually exclusive (Steam's
+// single-writer lock on the home): the Library is not started while a Session
+// or a session pod of a User playing from it exists, and moonlight-proxy
+// refuses those Users' launches while the Library pod exists. Both sides
+// check, create, then check again, so two racing starts can't both survive.
 type LibraryController struct {
 	Namespace     string
 	K8sClient     kubernetes.Interface
 	SessionClient v1alpha1client.SessionInterface
-	PodInformer   generic.Informer[*corev1.Pod]
+	// UserClient maps a Session's User to its library for the Steam lock,
+	// read live like the Sessions themselves.
+	UserClient  v1alpha1client.UserInterface
+	PodInformer generic.Informer[*corev1.Pod]
+	// Pairings, if set (WatchCloseRequests), carry moonlight-proxy's "Close
+	// Library" requests (v1alpha1types.LibraryCloseAnnotation).
+	Pairings generic.NamespacedLister[*v1alpha1types.Pairing]
+	// PairingClient clears refused close requests.
+	PairingClient v1alpha1client.PairingInterface
 	Exec          PodExecutor
 	// Catalogue, if set, is scanned while the Library runs and as it stops.
 	Catalogue *Catalogue
 
 	controller generic.Controller[*corev1.Pod]
 	now        func() time.Time
-	// download is the progress last seen on a listed download. Only the
-	// idle check (one worker) touches it; a new leader starts it afresh.
-	download downloadProgress
+	// downloads is the progress last seen on a listed download, per Library
+	// pod. Only the idle check (one worker) touches it; a new leader starts
+	// it afresh.
+	downloads map[types.UID]downloadProgress
 	LibraryControllerOptions
+}
+
+// The Library pod's volumes of its library's home and games claims.
+const (
+	libraryHomeVolume  = "steam-home"
+	libraryGamesVolume = "games"
+)
+
+// LibraryRef is one library: the shared one (Owner "") or a User's own.
+type LibraryRef struct {
+	Owner    string
+	HomePVC  string
+	GamesPVC string
+}
+
+// LibraryFor is the library user plays from; a nil user (no User of that
+// name) gets the shared one.
+func (c *LibraryController) LibraryFor(user *v1alpha1types.User) LibraryRef {
+	if user == nil || user.Spec.Library == nil {
+		return LibraryRef{HomePVC: c.HomePVC, GamesPVC: c.GamesPVC}
+	}
+	return LibraryRef{
+		Owner:    user.Name,
+		HomePVC:  user.Spec.Library.HomeClaimName,
+		GamesPVC: user.Spec.Library.GamesClaimName,
+	}
+}
+
+// libraryAuthSecretFor is the basic-auth Secret of owner's Library.
+func libraryAuthSecretFor(owner string) string {
+	if owner == "" {
+		return libraryAuthSecret
+	}
+	return libraryAuthSecret + "-" + owner
 }
 
 func NewLibraryController(
 	namespace string,
 	k8sClient kubernetes.Interface,
 	sessionClient v1alpha1client.SessionInterface,
+	userClient v1alpha1client.UserInterface,
 	podInformer generic.Informer[*corev1.Pod],
 	exec PodExecutor,
 	options LibraryControllerOptions, //nolint:gocritic // built once at startup
@@ -270,9 +327,11 @@ func NewLibraryController(
 		Namespace:                namespace,
 		K8sClient:                k8sClient,
 		SessionClient:            sessionClient,
+		UserClient:               userClient,
 		PodInformer:              podInformer,
 		Exec:                     exec,
 		now:                      time.Now,
+		downloads:                map[types.UID]downloadProgress{},
 		LibraryControllerOptions: options,
 	}
 	c.controller = generic.NewController(podInformer, c.Reconcile, generic.ControllerOptions{
@@ -286,35 +345,196 @@ func (c *LibraryController) Run(ctx context.Context) error {
 	return c.controller.Run(ctx) //nolint:wrapcheck // the caller names the controller
 }
 
-// Reconcile runs the idle check on the Library pod and requeues itself, so
+// Reconcile runs the idle check on a Library pod and requeues itself, so
 // the check keeps running without pod events.
 func (c *LibraryController) Reconcile(namespace, name string, pod *corev1.Pod) error {
 	// Load bearing: a missing pod arrives as a typed nil.
-	if pod == nil || name != LibraryPodName || pod.DeletionTimestamp != nil {
+	if pod == nil || pod.DeletionTimestamp != nil {
+		return nil
+	}
+	// Only the pod its owner label names: the label decides which library
+	// the catalogue scan syncs.
+	owner := v1alpha1types.LibraryOwnerOf(pod.Labels)
+	if name != v1alpha1types.LibraryPodNameFor(owner) {
 		return nil
 	}
 	ctx := context.Background()
-	if c.Catalogue != nil && podReady(pod) && c.Catalogue.ScanDue() {
+	orphaned, ownerErr := c.ownerGone(ctx, pod, owner)
+	if orphaned {
+		klog.Infof("Library %s's User is gone or plays from another library, or its claims moved, stopping it", name)
+		return c.stopWithoutScan(ctx, pod)
+	}
+	closing, closeErr := c.closeRequested(ctx, pod, owner)
+	if closing {
+		klog.Infof("Library %s closed from Moonlight, stopping it", name)
+		return c.stop(ctx, pod)
+	}
+	// An owner we couldn't check gets no scan, periodic or final: it would
+	// re-create a removed library's Apps. The idle check still runs, so an
+	// API fault can't keep an idle Library up.
+	if c.Catalogue != nil && ownerErr == nil && podReady(pod) && c.Catalogue.ScanDue(owner) {
 		c.scanCatalogue(ctx, pod, catalogueArtBudget)
 	}
-	requeueAfter, err := c.reconcileIdle(ctx, pod)
+	requeueAfter, err := c.reconcileIdle(ctx, pod, ownerErr == nil)
 	if c.Catalogue != nil && requeueAfter > catalogueScanInterval {
 		requeueAfter = catalogueScanInterval
 	}
 	if requeueAfter > 0 {
 		c.controller.EnqueueAfter(namespace, name, requeueAfter)
 	}
-	return err
+	// A close we couldn't check is retried (rate-limited): the user was told
+	// the Library is closing. The idle check and scan still ran meanwhile.
+	return stderrors.Join(ownerErr, closeErr, err)
+}
+
+// ownerGone reports whether a Library pod has lost its library: an own
+// library's User is deleted or no longer has spec.library (XERK-2641), or the
+// pod mounts other home or games claims than its library names now
+// (XERK-2646): spec.library's claims, or for the shared library (owner "")
+// the --library-*-pvc flags, which a restarted operator may have changed
+// under a pod that outlived it. Nobody can reach such a pod as their library
+// (the page picks the library as it is now), and its scans would re-create
+// Apps Catalogue.Refresh deletes, or sync Apps from a games volume sessions
+// no longer mount. The User is read live, as in closeRequested: a lagging
+// watch would stop a new User's Library.
+func (c *LibraryController) ownerGone(ctx context.Context, pod *corev1.Pod, owner string) (bool, error) {
+	if owner == "" {
+		return libraryClaimsMoved(pod, c.LibraryFor(nil)), nil
+	}
+	user, err := c.UserClient.Get(ctx, owner, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("reading Library %s's User: %w", owner, err)
+	}
+	return user.LibraryOwner() != owner || libraryClaimsMoved(pod, c.LibraryFor(user)), nil
+}
+
+// libraryClaimsMoved reports whether pod mounts other home or games claims
+// than lib. The volume names are those of every Library pod ever built
+// (TestLibraryPodClaimVolumeNames): renaming them would stop every Library.
+func libraryClaimsMoved(pod *corev1.Pod, lib LibraryRef) bool {
+	return libraryPodClaim(pod, libraryHomeVolume) != lib.HomePVC ||
+		libraryPodClaim(pod, libraryGamesVolume) != lib.GamesPVC
+}
+
+// libraryPodClaim is the claim a Library pod mounts as volume, "" for none.
+func libraryPodClaim(pod *corev1.Pod, volume string) string {
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == volume && v.PersistentVolumeClaim != nil {
+			return v.PersistentVolumeClaim.ClaimName
+		}
+	}
+	return ""
+}
+
+// WatchCloseRequests acts on moonlight-proxy's "Close Library" requests,
+// which it records on the requester's Pairing: it may not delete pods itself
+// (it is internet-facing), and a close then also goes through stop().
+func (c *LibraryController) WatchCloseRequests(pairings cache.SharedIndexInformer, client v1alpha1client.PairingInterface) error {
+	c.Pairings = generic.NewLister[*v1alpha1types.Pairing](pairings.GetIndexer()).Namespaced(c.Namespace)
+	c.PairingClient = client
+	_, err := pairings.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    c.enqueueCloseRequest,
+		UpdateFunc: func(_, obj any) { c.enqueueCloseRequest(obj) },
+	})
+	if err != nil {
+		return fmt.Errorf("watching Pairings for Library close requests: %w", err)
+	}
+	return nil
+}
+
+// enqueueCloseRequest queues the Library pod a Pairing asks to close, so
+// Reconcile stops it now rather than at its next idle check.
+func (c *LibraryController) enqueueCloseRequest(obj any) {
+	pairing, ok := obj.(*v1alpha1types.Pairing)
+	if !ok {
+		return
+	}
+	uid := pairing.Annotations[v1alpha1types.LibraryCloseAnnotation]
+	if uid == "" {
+		return
+	}
+	pods, err := c.PodInformer.Namespaced(c.Namespace).List(labels.Everything())
+	if err != nil {
+		klog.Errorf("Listing Library pods for a close request: %v", err)
+		return
+	}
+	for _, pod := range pods {
+		if string(pod.UID) == uid {
+			c.controller.Enqueue(pod.Namespace, pod.Name)
+		}
+	}
+}
+
+// closeRequested reports whether a User of owner's library asked, from
+// Moonlight, to close this Library pod. Requests name the pod's UID, so one
+// left on a Pairing never closes a later Library. A request from a Pairing
+// whose User plays from another library (or is gone) is refused and cleared,
+// so it can't take effect if that User later moves to this library. A failed
+// User read is an error, so the caller retries.
+func (c *LibraryController) closeRequested(ctx context.Context, pod *corev1.Pod, owner string) (bool, error) {
+	if c.Pairings == nil {
+		return false, nil
+	}
+	pairings, err := c.Pairings.List(labels.Everything())
+	if err != nil {
+		return false, fmt.Errorf("listing Pairings for Library close requests: %w", err)
+	}
+	for _, pairing := range pairings {
+		if pairing.Annotations[v1alpha1types.LibraryCloseAnnotation] != string(pod.UID) {
+			continue
+		}
+		// Live, like the Steam lock's reads: spec.library may just have changed.
+		user, err := c.UserClient.Get(ctx, pairing.Spec.UserReference.Name, metav1.GetOptions{})
+		switch {
+		case errors.IsNotFound(err):
+			klog.Infof("Refusing Pairing %s's request to close Library %s: its User is gone", pairing.Name, pod.Name)
+		case err != nil:
+			return false, fmt.Errorf("reading the User of Pairing %s for a Library close request: %w", pairing.Name, err)
+		case user.LibraryOwner() == owner:
+			return true, nil
+		default:
+			klog.Infof("Refusing Pairing %s's request to close Library %s: User %s plays from another library", pairing.Name, pod.Name, user.Name)
+		}
+		c.clearCloseRequest(ctx, pairing.Name, string(pod.UID))
+	}
+	return false, nil
+}
+
+// clearCloseRequest removes a refused close request from a Pairing, only if
+// it still names uid: a newer request written meanwhile is kept.
+func (c *LibraryController) clearCloseRequest(ctx context.Context, pairing, uid string) {
+	if c.PairingClient == nil {
+		return
+	}
+	path := "/metadata/annotations/" + strings.ReplaceAll(strings.ReplaceAll(v1alpha1types.LibraryCloseAnnotation, "~", "~0"), "/", "~1")
+	patch, err := json.Marshal([]map[string]string{
+		{"op": "test", "path": path, "value": uid},
+		{"op": "remove", "path": path},
+	})
+	if err == nil {
+		_, err = c.PairingClient.Patch(ctx, pairing, types.JSONPatchType, patch, metav1.PatchOptions{})
+	}
+	if err != nil && !errors.IsNotFound(err) && !errors.IsInvalid(err) && !errors.IsConflict(err) {
+		klog.Errorf("Clearing Pairing %s's refused Library close request: %v", pairing, err)
+	}
 }
 
 // reconcileIdle stops the Library once it is idle, and otherwise says when to
-// look again.
-func (c *LibraryController) reconcileIdle(ctx context.Context, pod *corev1.Pod) (time.Duration, error) {
+// look again. finalScan false skips stop()'s last catalogue scan (an owner
+// that couldn't be checked).
+func (c *LibraryController) reconcileIdle(ctx context.Context, pod *corev1.Pod, finalScan bool) (time.Duration, error) {
+	stop := c.stop
+	if !finalScan {
+		stop = c.stopWithoutScan
+	}
 	// A failed or evicted Library serves nobody but would hold the Steam lock
 	// (and block launches) until it idled out.
 	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
 		klog.Infof("Library pod is %s, removing it", pod.Status.Phase)
-		return 0, c.stop(ctx, pod)
+		return 0, stop(ctx, pod)
 	}
 
 	if wait, _ := c.untilIdle(pod); wait > 0 {
@@ -354,7 +574,7 @@ func (c *LibraryController) reconcileIdle(ctx context.Context, pod *corev1.Pod) 
 	}
 
 	klog.Infof("Library %s with no downloads, stopping it", why)
-	return 0, c.stop(ctx, fresh)
+	return 0, stop(ctx, fresh)
 }
 
 // untilIdle returns how long until the Library counts as idle: no browser
@@ -377,6 +597,16 @@ func (c *LibraryController) untilIdle(pod *corev1.Pod) (wait time.Duration, why 
 // for it to exit, then deletes the pod. A failed shutdown still deletes the
 // pod: SIGTERM is the fallback, and leaving it up would hold the Steam lock.
 func (c *LibraryController) stop(ctx context.Context, pod *corev1.Pod) error {
+	return c.shutDown(ctx, pod, c.Catalogue != nil)
+}
+
+// stopWithoutScan is stop for a Library whose owner lost their library: its
+// Apps are no longer anyone's, so it skips the last scan.
+func (c *LibraryController) stopWithoutScan(ctx context.Context, pod *corev1.Pod) error {
+	return c.shutDown(ctx, pod, false)
+}
+
+func (c *LibraryController) shutDown(ctx context.Context, pod *corev1.Pod, scan bool) error {
 	if podReady(pod) {
 		shutdownCtx, cancel := context.WithTimeout(ctx, libraryShutdownTimeout)
 		_, err := c.Exec(shutdownCtx, pod.Namespace, pod.Name, libraryContainer, steamShutdownCommand)
@@ -392,10 +622,11 @@ func (c *LibraryController) stop(ctx context.Context, pod *corev1.Pod) error {
 		}
 		// Last look, now Steam has written its manifests out. No art: the
 		// Steam lock is held until the pod is gone; the next run fetches it.
-		if c.Catalogue != nil {
+		if scan {
 			c.scanCatalogue(ctx, pod, 0)
 		}
 	}
+	delete(c.downloads, pod.UID)
 	err := c.K8sClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: &pod.UID},
 	})
@@ -451,8 +682,8 @@ done
 var steamRelinkCommand = []string{"s6-setuidgid", "abc", "sh", "-c", steamRelinkScript, "sh", libraryHome, libraryHome, AppHomePath}
 
 // libraryPreStopCommand runs stop()'s shutdown and relink on any delete that
-// skips stop(): moonlight-proxy's "Close Library" tile deletes the pod (it may
-// not exec into it), as does a manual delete. After stop() both are no-ops.
+// skips stop(): a manual delete, a drain or an eviction. After stop() both are
+// no-ops.
 var libraryPreStopCommand = []string{"sh", "-c",
 	"(" + steamShutdownScript + "); s6-setuidgid abc sh -c \"$1\" sh " + libraryHome + " " + libraryHome + " " + AppHomePath,
 	"sh", steamRelinkScript,
@@ -497,7 +728,7 @@ func (c *LibraryController) downloadsInProgress(ctx context.Context, pod *corev1
 		what = append(what, fmt.Sprintf("Heroic: %d queued", queued))
 	}
 	if len(what) == 0 {
-		c.download = downloadProgress{}
+		delete(c.downloads, pod.UID)
 		return "", nil
 	}
 	downloading := strings.Join(what, "; ")
@@ -525,10 +756,10 @@ type downloadProgress struct {
 // Heroic download lands in the game's own folder). First sight counts as
 // progress, so a restarted operator waits a full stall timeout.
 func (c *LibraryController) downloadProgressing(uid types.UID, files string, rx, tx uint64) bool {
-	now, last := c.now(), c.download
+	now, last := c.now(), c.downloads[uid]
 	if last.uid != uid || last.files != files || rx < last.rx || tx < last.tx ||
 		rx-last.rx >= libraryDownloadMinBytes+(tx-last.tx)/libraryStreamAckRatio {
-		c.download = downloadProgress{uid: uid, files: files, rx: rx, tx: tx, at: now}
+		c.downloads[uid] = downloadProgress{uid: uid, files: files, rx: rx, tx: tx, at: now}
 		return true
 	}
 	return now.Sub(last.at) < libraryDownloadStallTimeout
@@ -632,10 +863,10 @@ func libraryAnnotatedTime(pod *corev1.Pod, annotation string) time.Time {
 	return last
 }
 
-// RecordActivity stamps the Library pod with the time of the last browser
-// traffic (see libraryActivityAnnotation) and, unless visit is zero, of the
-// last user-opened page load (libraryVisitAnnotation).
-func (c *LibraryController) RecordActivity(ctx context.Context, at, visit time.Time) error {
+// RecordActivity stamps owner's Library pod with the time of the last
+// browser traffic (see libraryActivityAnnotation) and, unless visit is zero,
+// of the last user-opened page load (libraryVisitAnnotation).
+func (c *LibraryController) RecordActivity(ctx context.Context, owner string, at, visit time.Time) error {
 	annotations := map[string]string{libraryActivityAnnotation: at.UTC().Format(time.RFC3339)}
 	if !visit.IsZero() {
 		annotations[libraryVisitAnnotation] = visit.UTC().Format(time.RFC3339)
@@ -646,18 +877,19 @@ func (c *LibraryController) RecordActivity(ctx context.Context, at, visit time.T
 	if err != nil {
 		return fmt.Errorf("encoding activity patch: %w", err)
 	}
-	_, err = c.K8sClient.CoreV1().Pods(c.Namespace).Patch(ctx, LibraryPodName, types.MergePatchType, patch, metav1.PatchOptions{})
+	_, err = c.K8sClient.CoreV1().Pods(c.Namespace).Patch(ctx, v1alpha1types.LibraryPodNameFor(owner), types.MergePatchType, patch, metav1.PatchOptions{})
 	if err != nil && !errors.IsNotFound(err) {
 		return fmt.Errorf("patching Library pod: %w", err)
 	}
 	return nil
 }
 
-// EnsurePod returns the Library pod, creating it unless a game is running, in
-// which case it returns a non-empty reason and no pod.
-func (c *LibraryController) EnsurePod(ctx context.Context) (*corev1.Pod, string, error) {
+// EnsurePod returns lib's Library pod, creating it unless one of its games is
+// running, in which case it returns a non-empty reason and no pod.
+func (c *LibraryController) EnsurePod(ctx context.Context, lib LibraryRef) (*corev1.Pod, string, error) {
 	pods := c.K8sClient.CoreV1().Pods(c.Namespace)
-	pod, err := pods.Get(ctx, LibraryPodName, metav1.GetOptions{})
+	name := v1alpha1types.LibraryPodNameFor(lib.Owner)
+	pod, err := pods.Get(ctx, name, metav1.GetOptions{})
 	if err == nil {
 		return pod, "", nil
 	}
@@ -665,17 +897,29 @@ func (c *LibraryController) EnsurePod(ctx context.Context) (*corev1.Pod, string,
 		return nil, "", fmt.Errorf("failed to get Library pod: %w", err)
 	}
 
-	if busy, checkErr := c.gameRunning(ctx); checkErr != nil || busy {
+	if lib.HomePVC == "" || lib.GamesPVC == "" {
+		return nil, "", fmt.Errorf("library %q has no home or games claim", lib.Owner)
+	}
+	if lib.Owner != "" {
+		users, listErr := c.UserClient.List(ctx, metav1.ListOptions{})
+		if listErr != nil {
+			return nil, "", fmt.Errorf("failed to list users: %w", listErr)
+		}
+		if conflict := libraryClaimsConflict(lib, c.HomePVC, c.GamesPVC, users.Items); conflict != nil {
+			return nil, "", conflict
+		}
+	}
+	if busy, checkErr := c.gameRunning(ctx, lib); checkErr != nil || busy {
 		return nil, libraryBusyReasonIf(busy), checkErr
 	}
-	if _, authErr := c.AuthPassword(ctx); authErr != nil {
+	if _, authErr := c.AuthPassword(ctx, lib.Owner); authErr != nil {
 		return nil, "", authErr
 	}
 
-	pod, err = pods.Create(ctx, c.buildPod(), metav1.CreateOptions{})
+	pod, err = pods.Create(ctx, c.buildPod(lib), metav1.CreateOptions{})
 	if errors.IsAlreadyExists(err) {
 		// A concurrent visit created it; that one ran the lock checks.
-		pod, err = pods.Get(ctx, LibraryPodName, metav1.GetOptions{})
+		pod, err = pods.Get(ctx, name, metav1.GetOptions{})
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to get Library pod: %w", err)
 		}
@@ -684,11 +928,11 @@ func (c *LibraryController) EnsurePod(ctx context.Context) (*corev1.Pod, string,
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create Library pod: %w", err)
 	}
-	klog.Info("Started the Library pod")
+	klog.Infof("Started the Library pod %s", name)
 
 	// A launch may have passed moonlight-proxy's check before our pod
 	// existed. Whichever side looks second sees the other and backs off.
-	busy, err := c.gameRunning(ctx)
+	busy, err := c.gameRunning(ctx, lib)
 	if err != nil || busy {
 		delErr := pods.Delete(ctx, pod.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &pod.UID}})
 		if delErr != nil && !errors.IsNotFound(delErr) {
@@ -706,36 +950,118 @@ func libraryBusyReasonIf(busy bool) string {
 	return ""
 }
 
-// gameRunning reports whether a game session holds Steam: any Session, or a
-// session pod still terminating after its Session is gone. Read from the API
-// server, not the informer, so a Session created a moment ago counts.
-func (c *LibraryController) gameRunning(ctx context.Context) (bool, error) {
-	sessions, err := c.SessionClient.List(ctx, metav1.ListOptions{Limit: 1})
+// errLibraryClaims: a User's library is configured on a claim it can't have.
+var errLibraryClaims = stderrors.New("library misconfigured")
+
+// libraryClaimsConflict refuses an own library (lib.Owner set) on a claim of
+// the shared library's or of another User's own library: each library's lock
+// sees only its own Users' sessions and Library, so two libraries on one
+// claim would let two Steams write one home. Of two Users on one claim, the
+// one created first keeps it, so a misconfigured newcomer can't lock out a
+// working User.
+func libraryClaimsConflict(lib LibraryRef, sharedHome, sharedGames string, users []v1alpha1types.User) error {
+	var self *v1alpha1types.User
+	for i := range users {
+		if users[i].Name == lib.Owner {
+			self = &users[i]
+		}
+	}
+	precedes := func(other *v1alpha1types.User) bool {
+		if self == nil {
+			return true
+		}
+		a, b := other.CreationTimestamp.Time, self.CreationTimestamp.Time
+		return a.Before(b) || (a.Equal(b) && other.Name < self.Name)
+	}
+	taken := map[string]string{sharedHome: "the shared library", sharedGames: "the shared library"}
+	for i := range users {
+		if l := users[i].Spec.Library; l != nil && users[i].Name != lib.Owner && precedes(&users[i]) {
+			taken[l.HomeClaimName] = "user " + users[i].Name
+			taken[l.GamesClaimName] = "user " + users[i].Name
+		}
+	}
+	if lib.HomePVC == lib.GamesPVC {
+		return fmt.Errorf("%w: user %s's library uses claim %s for both its home and its games", errLibraryClaims, lib.Owner, lib.HomePVC)
+	}
+	for _, claim := range []string{lib.HomePVC, lib.GamesPVC} {
+		if other, ok := taken[claim]; ok && claim != "" {
+			return fmt.Errorf("%w: user %s's library uses claim %s, which is %s's", errLibraryClaims, lib.Owner, claim, other)
+		}
+	}
+	return nil
+}
+
+// gameRunning reports whether a game session holds lib's Steam: a Session of
+// a User playing from lib, or a session (or App) pod, still terminating or
+// not, of such a User or mounting lib's home or games claim. The claims
+// count whatever the User's library is now: it may have changed under a
+// running pod. Read from the API server, not the informer, so a Session
+// created a moment ago counts. A session whose User can't be found counts for
+// every library: its library is unknown.
+func (c *LibraryController) gameRunning(ctx context.Context, lib LibraryRef) (bool, error) {
+	owner := lib.Owner
+	sessions, err := c.SessionClient.List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return false, fmt.Errorf("failed to list sessions: %w", err)
 	}
-	if len(sessions.Items) > 0 {
-		return true, nil
+	ownerOf := map[string]string{}
+	holds := func(userName string) (bool, error) {
+		if userName == "" {
+			return true, nil
+		}
+		userOwner, ok := ownerOf[userName]
+		if !ok {
+			user, getErr := c.UserClient.Get(ctx, userName, metav1.GetOptions{})
+			switch {
+			case errors.IsNotFound(getErr):
+				return true, nil
+			case getErr != nil:
+				return false, fmt.Errorf("failed to get user %s: %w", userName, getErr)
+			}
+			userOwner = user.LibraryOwner()
+			ownerOf[userName] = userOwner
+		}
+		return userOwner == owner, nil
 	}
-	pods, err := c.K8sClient.CoreV1().Pods(c.Namespace).List(ctx, metav1.ListOptions{
-		LabelSelector: labels.SelectorFromSet(labels.Set{
-			v1alpha1types.SessionPodLabel: v1alpha1types.SessionPodLabelValue,
-		}).String(),
-		Limit: 1,
-	})
-	if err != nil {
-		return false, fmt.Errorf("failed to list session pods: %w", err)
+	for i := range sessions.Items {
+		if busy, holdErr := holds(sessions.Items[i].Spec.UserReference.Name); holdErr != nil || busy {
+			return busy, holdErr
+		}
 	}
-	return len(pods.Items) > 0, nil
+	// Session pods, and every pod built for a User's session (the App pod
+	// beside a session pod, --app-pod-host-dir, carries only the User's name).
+	var pods []corev1.Pod
+	for _, selector := range []string{v1alpha1types.SessionPodLabel + "=" + v1alpha1types.SessionPodLabelValue, "direwolf/user"} {
+		list, listErr := c.K8sClient.CoreV1().Pods(c.Namespace).List(ctx, metav1.ListOptions{LabelSelector: selector})
+		if listErr != nil {
+			return false, fmt.Errorf("failed to list session pods: %w", listErr)
+		}
+		pods = append(pods, list.Items...)
+	}
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Labels[v1alpha1types.LibraryPodLabel] != "" {
+			continue
+		}
+		for _, v := range pod.Spec.Volumes {
+			if pvc := v.PersistentVolumeClaim; pvc != nil && (pvc.ClaimName == lib.HomePVC || pvc.ClaimName == lib.GamesPVC) {
+				return true, nil
+			}
+		}
+		if busy, holdErr := holds(pod.Labels["direwolf/user"]); holdErr != nil || busy {
+			return busy, holdErr
+		}
+	}
+	return false, nil
 }
 
-func (c *LibraryController) buildPod() *corev1.Pod {
+func (c *LibraryController) buildPod(lib LibraryRef) *corev1.Pod {
 	volumes := []corev1.Volume{
-		{Name: "steam-home", VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: c.HomePVC},
+		{Name: libraryHomeVolume, VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: lib.HomePVC},
 		}},
-		{Name: "games", VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: c.GamesPVC},
+		{Name: libraryGamesVolume, VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: lib.GamesPVC},
 		}},
 		// Steam's CEF and Heroic's Electron fall over on the 64Mi default.
 		{Name: "dshm", VolumeSource: corev1.VolumeSource{
@@ -745,9 +1071,9 @@ func (c *LibraryController) buildPod() *corev1.Pod {
 			},
 		}},
 	}
-	return &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      LibraryPodName,
+			Name:      v1alpha1types.LibraryPodNameFor(lib.Owner),
 			Namespace: c.Namespace,
 			Labels: map[string]string{
 				v1alpha1types.LibraryPodLabel: v1alpha1types.LibraryPodLabelValue,
@@ -775,8 +1101,11 @@ func (c *LibraryController) buildPod() *corev1.Pod {
 					// none, so a window covering the screen had no way out
 					// (XERK-1878).
 					{Name: "SELKIES_DESKTOP", Value: "true"},
+					// Where the image's Battle.net installs games: on the games
+					// volume, which steam-backup-saves does not copy.
+					{Name: "BATTLENET_GAMES", Value: path.Join(c.GamesPath, "battlenet")},
 					{Name: "PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: libraryAuthSecret},
+						LocalObjectReference: corev1.LocalObjectReference{Name: libraryAuthSecretFor(lib.Owner)},
 						Key:                  libraryAuthKey,
 					}}},
 				},
@@ -790,32 +1119,55 @@ func (c *LibraryController) buildPod() *corev1.Pod {
 					PeriodSeconds: 2,
 				},
 				VolumeMounts: []corev1.VolumeMount{
-					{Name: "steam-home", MountPath: libraryHome},
-					{Name: "games", MountPath: c.GamesPath},
+					{Name: libraryHomeVolume, MountPath: libraryHome},
+					{Name: libraryGamesVolume, MountPath: c.GamesPath},
 					{Name: "dshm", MountPath: "/dev/shm"},
 				},
 			}},
 		},
 	}
+	if lib.Owner != "" {
+		pod.Labels[v1alpha1types.LibraryOwnerLabel] = lib.Owner
+	}
+	// What the image's wow-addons-update keeps installed in WoW there. Left
+	// unset when the operator's list is unreadable: the Library then leaves
+	// installed addons alone.
+	if !c.WoWAddonsInvalid {
+		env := &pod.Spec.Containers[0].Env
+		*env = append(*env, corev1.EnvVar{Name: "WOW_ADDONS", Value: wowAddonsEnv(c.WoWAddons)})
+		// Only with a curseforge addon: every process in the desktop sees it.
+		// Read at container start: a Secret added later needs a new Library pod.
+		if usesCurseForge(c.WoWAddons) {
+			*env = append(*env, corev1.EnvVar{Name: "CURSEFORGE_API_KEY", ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: wowAddonsCurseForgeSecret},
+					Key:                  "apiKey",
+					Optional:             new(true),
+				},
+			}})
+		}
+	}
+	return pod
 }
 
-// AuthPassword returns the Library's basic-auth password (see
+// AuthPassword returns owner's Library's basic-auth password (see
 // libraryAuthSecret), creating it on first use. It is never rotated by the
 // operator: a running pod keeps the value it started with.
-func (c *LibraryController) AuthPassword(ctx context.Context) (string, error) {
+func (c *LibraryController) AuthPassword(ctx context.Context, owner string) (string, error) {
 	secrets := c.K8sClient.CoreV1().Secrets(c.Namespace)
-	secret, err := secrets.Get(ctx, libraryAuthSecret, metav1.GetOptions{})
+	secretName := libraryAuthSecretFor(owner)
+	secret, err := secrets.Get(ctx, secretName, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
 		raw := make([]byte, 32)
 		if _, err = rand.Read(raw); err != nil {
 			return "", fmt.Errorf("generating Library password: %w", err)
 		}
 		secret, err = secrets.Create(ctx, &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: libraryAuthSecret, Namespace: c.Namespace},
+			ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: c.Namespace},
 			Data:       map[string][]byte{libraryAuthKey: []byte(hex.EncodeToString(raw))},
 		}, metav1.CreateOptions{})
 		if errors.IsAlreadyExists(err) {
-			secret, err = secrets.Get(ctx, libraryAuthSecret, metav1.GetOptions{})
+			secret, err = secrets.Get(ctx, secretName, metav1.GetOptions{})
 		}
 	}
 	if err != nil {
@@ -823,7 +1175,7 @@ func (c *LibraryController) AuthPassword(ctx context.Context) (string, error) {
 	}
 	password := string(secret.Data[libraryAuthKey])
 	if password == "" {
-		return "", fmt.Errorf("library auth secret %s has no %q key", libraryAuthSecret, libraryAuthKey)
+		return "", fmt.Errorf("library auth secret %s has no %q key", secretName, libraryAuthKey)
 	}
 	return password, nil
 }

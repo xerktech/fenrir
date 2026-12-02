@@ -71,3 +71,26 @@ paths:
   answers 400 to anything but a 32-hex key and a decimal IV, and the operator retries that until the
   launch times out (~90 s, holding a pod and a GPU claim). Keep both checks in step with Wolf's.
   - Tests: `pkg/moonlight/rest_test.go` "TestValidStreamKeys", "TestLaunchAndResumeRefuseMalformedKeys".
+- Encrypted RTSP (Sunshine's `rtspenc://`, XERK-2118): a client sending `corever>=1` on /launch or
+  /resume sets `spec.config.encryptedRTSP`, and the operator asks Wolf for it (`rtsp_encrypted`).
+  - `status.streamURL`'s scheme comes only from Wolf: its sessions/add reply, then its session
+    listing. Never from spec: an older Wolf ignores the request and speaks plaintext, while an
+    encrypting Wolf refuses plaintext RTSP, so a wrong scheme fails the stream either way.
+  - Tests: `TestLaunchRecordsEncryptedRTSPSupport`, `TestResumeReattachesRunningSession`,
+    `TestReconcileActiveStreamsEncryptedRTSPFollowsWolf`.
+- mDNS (`pkg/moonlight/mdns.go`, `--mdns`, XERK-2144) is a hand-rolled IPv4 responder.
+  - zeroconf libraries failed QA: libp2p/zeroconf never answers the host's A query (moonlight-qt
+    then never resolves it), and it and brutella/dnssd reply once per question to any source.
+  - A reply carries only the receiving link's addresses; a fixed IP list sends pod-network
+    addresses to the LAN. Tests: `TestMDNSReplyCarriesOnlyReceivingLinkAddresses`.
+  - Off-link sources get nothing; a query gets one bounded reply (`TestMDNSReplyIsBoundedPerQuery`).
+  - `--mdns-address` (a LoadBalancer IP in front of the proxy) replaces the link's addresses with
+    that one, as host `direwolf.local`, never the node's name; links whose subnet lacks it are not
+    joined. Tests: `TestMDNSReplyCarriesOnlyAdvertisedAddress`.
+  - IPv4 only: the proxy refuses non-IPv4 streams, so no AAAA may steer a client to IPv6.
+  - It joins only links that have an IPv4 address: the kernel caps one socket's group joins
+    (`igmp_max_memberships`, 20 on talos04), and talos04 has 30+ links, most pod veths.
+  - A bind failure (another responder on 5353) only warns: adding the host by address still works.
+  - `TestAdvertiseMDNSAnswersQueries` skips where 5353 is taken (e.g. avahi); run it in
+    `unshare -rn` over a veth pair, with `lo` up (unicast replies to a local querier ride it).
+    Don't name links `a`/`b`: `ip` reads them as keywords.

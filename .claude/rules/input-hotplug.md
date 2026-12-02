@@ -20,7 +20,11 @@ paths:
     sibling running non-root with all caps dropped.
   - Opening is gated only by the device cgroup, by number and not path: 13:64 gave EPERM without
     the `cmd/nri-input` grant (13:* rwm). Re-check `nodev` if Talos or kubelet changes.
-- wolf-agent needs CAP_MKNOD (runtime default; dropping ALL in its sidecar policy breaks hotplug).
+- wolf-agent needs CAP_MKNOD. With no `sidecarPolicies.wolfAgent.securityContext` it runs as root
+  with drop ALL + add MKNOD, allowPrivilegeEscalation false (XERK-2143); a policy one replaces it
+  whole, so a policy dropping ALL without adding MKNOD breaks hotplug.
+  - Measured on talos04 (hostNetwork, those caps): conntrack table and `nf_conntrack_acct` read,
+    a root 0700 unix socket connects, mknod 13:x + O_PATH chmod work. Tests: `TestSessionPodConfinesWolfAgent`.
 - The App's containers (init too) always lose CAP_MKNOD (`dropMknod`, even if the App adds it):
   `13:*` plus containerd's default `c *:* m` would let a root App mknod and open host keyboards or
   another session's pads (XERK-1338). Tests: `TestSessionPodDropsAppMknod`.
@@ -29,11 +33,13 @@ paths:
   - NRI can't narrow the grant per minor: device rules are set only at container create.
   - A privileged App container, or any App hostPath volume, is refused
     (`validateAppConfinement`, XERK-1915). Tests: `TestBuildPodRejectsAppHostDevices`.
-  - Not covered: an App adding SYS_ADMIN mounts a devtmpfs and opens every `13:*`/`241:*` node,
-    host keyboards included. The Steam/Heroic Apps add SYS_ADMIN with seccomp Unconfined.
-  - Steam can't drop SYS_ADMIN: Proton's bwrap mounts a fresh `/proc`, which a masked `/proc`
-    forbids (EPERM, measured on talos04); `procMount: Unmasked` needs `hostUsers: false`, which
-    the apiserver rejects with hostNetwork. A per-minor eBPF device filter doesn't help either:
+  - Not covered in one pod: an App adding SYS_ADMIN mounts a devtmpfs and opens every
+    `13:*`/`241:*` node, host keyboards included, and can write the node's `core_pattern`.
+    The Steam/Heroic Apps add SYS_ADMIN with seccomp Unconfined. `--app-pod-host-dir` runs
+    the App user-namespaced in a pod of its own, where neither works (`app-pod.md`).
+  - In one pod Steam can't drop SYS_ADMIN: Proton's bwrap mounts a fresh `/proc`, which a masked
+    `/proc` forbids (EPERM, measured on talos04); `procMount: Unmasked` needs `hostUsers: false`,
+    which the apiserver rejects with hostNetwork. A per-minor eBPF device filter doesn't help:
     SYS_ADMIN with no seccomp detaches its own `cgroup_device` program via bpf() and then opens
     any device, host disks included (measured on talos04, XERK-1915).
 - `cmd/nri-input` gives every seccomp-Unconfined App container a default-allow filter denying bpf,
@@ -73,6 +79,36 @@ paths:
 - Wolf sends no unplug when a stream stops: it destroys the devices on StopStream. The agent
   clears both dirs on pause (`clearDevices`), or a stale 0666 node would open whatever device the
   kernel gives that minor next (another session's keyboard). Tests: `TestAgentPauseClearsDevices`.
+- An unplug removes a published node by the numbers its plug recorded, never by sysfs: Wolf
+  sends MAJOR "0", and since xerktech/wolf XERK-2412 the device is gone before the agent hears
+  of the unplug, so sysfs has nothing and the bridge refuses major 0 (QA: stale 0666 nodes in
+  6/6 unplugs, XERK-2402). A refused removal keeps its record for `pruneGoneDevices` to retry.
+  Tests: `TestAgentUnplugUsesThePlugsNumbers`.
+- Except a stream joined to the lobby: Wolf runs with `WOLF_LOBBY_KEEPS_JOYPADS=TRUE`
+  (`withWolfLobbyKeepsJoypads`), keeps its joypads plugged into the game, and the next stream's
+  `sessions/add` takes them over, so its pause keeps the nodes (XERK-2365).
+  - Why: recreated on every /resume, WoW under Wine missed the new pad about half the time,
+    though Wine itself picked it up each time (WINEDEBUG on talos04).
+  - `wolfCommand` refuses a Wolf without the switch: the agent would keep nodes of destroyed pads.
+  - catchUp keeps them too, but "joined" doesn't prove Wolf kept the pads: a stream can leave the
+    lobby during the outage (WolfUI combo, lobby stop), and then Wolf destroys them (QA read another
+    device through such a node). So the agent drops, each second, every node whose
+    `/sys/dev/char/<maj:min>` no longer points at its DEVPATH (`pruneGoneDevices`).
+  - The prune runs for the agent's whole life (`pruneLoop`), not only while the event stream is up,
+    and under the lock every device change takes: a prune between a plug's mknod and its record
+    dropped the new node. A plug replaces any record on its DEVNAME or minor: a destroyed pad's
+    record on a reused minor would prune the new pad.
+  - Tests: `TestAgentPauseKeepsLobbyStreamDevices`, `TestAgentPrunesNodesOfGoneDevices`,
+    `TestAgentPruneSparesNodeReusedByNewDevice`, `TestAgentPrunesWhileEventStreamIsDown` (Wolf
+    unreachable: no subscribe succeeds),
+    `TestWolfCommandRefusesWolfWithoutHTTPServersSwitch`.
+- An unplug whose node another device's record holds skips that node: no removal (XERK-2450).
+  The kernel reuses `eventN` but never `inputN`, so DEVPATH names one device; a pad destroyed
+  before its late unplug may have lost its node to a new pad, and non-split removes by DEVNAME.
+- Unplug and prune drop udev entries and announce removes through `dropEntries`, which spares any
+  DEVNAME or `c<maj:min>` a published record holds: each record lists all its device's entries
+  and events, and a PS5 pad's touchpad/motion records outlive the pad node a new pad took.
+  Tests: `TestAgentLateUnplugSpares*`, `TestAgentPruneSparesUdevEntryOfPartlyReusedDevice`.
 - Joining a stream to the Wolf lobby moves its joypads with an unplug addressed to the stream; once
   joined, real unplugs are re-fired addressed to the lobby. So the agent skips unplugs to a
   joining/joined stream (`ignoresUnplug`). Tests: `TestAgentKeepsDevicesMovedToLobby`.
@@ -81,9 +117,10 @@ paths:
   Tests: `TestSetNodeModeRefusesSwappedNode`.
 - CI runs tests non-root, so mknod EPERMs there: logic tests stub `makeCharNode`, or a refusal
   test passes for the wrong reason.
-- No synthetic udev netlink event: under hostNetwork it needs CAP_NET_ADMIN on the host netns and
-  then reaches every hostNetwork process on the node. The App hears the node's udevd instead
-  (XERK-1337, measured on talos04):
+- No synthetic udev netlink event in one session pod: under hostNetwork it needs CAP_NET_ADMIN on
+  the host netns and then reaches every hostNetwork process on the node. The App hears the node's
+  udevd instead (XERK-1337, measured on talos04). A split App pod has its own netns, so its
+  `udev-relay` does send them (`app-pod.md`):
   - libudev subscribes to udev events only if `/run/udev/control` exists; without it SDL2 missed
     every pad plugged after it started. The `init` init container creates it in the udev volume, as
     libudev checks once, at monitor creation. Tests: `TestSessionPodCreatesUdevControl`.

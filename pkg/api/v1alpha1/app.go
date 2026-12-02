@@ -18,6 +18,11 @@ type App struct {
 	Spec AppSpec `json:"spec"`
 }
 
+// AppSpec is an App's spec. vrPort needs requireAppPod: the VR port is a
+// hostPort on the App pod, off the host network; in the host-networked
+// session pod a VR server would listen on the node's own network.
+// +kubebuilder:validation:XValidation:rule="!has(self.vrPort) || !self.vrPort || (has(self.requireAppPod) && self.requireAppPod)",message="vrPort needs requireAppPod"
+// +kubebuilder:validation:XValidation:rule="!has(self.stateMounts) || size(self.stateMounts) == 0 || has(self.volumeClaimTemplate)",message="stateMounts needs volumeClaimTemplate"
 type AppSpec struct {
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
@@ -76,11 +81,52 @@ type AppSpec struct {
 	// may still reference its own claims). A per-game setting the scanner keeps.
 	// +kubebuilder:validation:Optional
 	GPU *AppGPU `json:"gpu,omitempty" xml:"-"`
+
+	// RequireAppPod refuses Sessions unless the operator runs the App in its
+	// own pod off the host network (--app-pod-host-dir). For an App whose
+	// programs listen on 127.0.0.1 (Battle.net's client and Agent): in the
+	// host-networked session pod that is the node's loopback, open to every
+	// process on the node, and two Sessions on one node collide on fixed ports.
+	// +kubebuilder:validation:Optional
+	RequireAppPod bool `json:"requireAppPod,omitempty" xml:"-"`
+
+	// VRPort gives each Session one host port, from the operator's
+	// --vr-port-range, for a VR server (WiVRn) in the App pod: TCP and UDP
+	// on the same number, declared as hostPorts on the App's first container
+	// and handed to every App container as DIREWOLF_VR_PORT. A headset dials
+	// it at the node's IP. Needs requireAppPod.
+	// +kubebuilder:validation:Optional
+	VRPort bool `json:"vrPort,omitempty" xml:"-"`
+
+	// StateMounts are directories kept per User and App: each is the
+	// subdirectory mounts/<name> of the volumeClaimTemplate's PVC, mounted at
+	// /srv/direwolf/state/<name> in every App container. For an App whose
+	// home is shared (the Steam home) but which needs some state of its own,
+	// such as a VR server's pairing keys. The App can't mount that PVC itself:
+	// it holds Wolf's data too. Needs volumeClaimTemplate.
+	//
+	// The path is fixed, never in a volume (XERK-2713): the runtime follows
+	// links at a mount point, so one in a volume a game writes could put the
+	// User's directory over /etc. The image links its own paths there.
+	// +kubebuilder:validation:Optional
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=name
+	StateMounts []StateMount `json:"stateMounts,omitempty" xml:"-"`
+}
+
+// StateMount is one of an App's per-User directories (AppSpec.StateMounts).
+type StateMount struct {
+	// Name picks the directory, mounts/<name>, on the PVC, and where it is
+	// mounted, /srv/direwolf/state/<name>: renaming one starts it empty.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
 }
 
 // Positive means a nonzero digit before any suffix or exponent (the schema
-// already checks quantity syntax). Not quantity(): CEL's quantity library
-// needs Kubernetes 1.29, and the chart supports 1.28 (XERK-1521).
+// already checks quantity syntax). A regex, not CEL's quantity library
+// (XERK-1521); both compile on the chart's 1.36 floor.
 
 // +kubebuilder:validation:XValidation:rule="!has(self.memory) || string(self.memory).matches('^[+]?[0-9.]*[1-9]')",message="memory must be positive"
 

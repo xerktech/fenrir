@@ -44,6 +44,13 @@ func agentTokenSecretName(sessionName string) string {
 	return sessionName + "-wolf-agent-token"
 }
 
+// vrAgentTokenSecretName is vr-agent's token Secret, in a native VR pod
+// (XERK-2747) and a Moonlight Session's split App pod (XERK-2740): its own,
+// never wolf-agent's, which also drives Wolf.
+func vrAgentTokenSecretName(sessionName string) string {
+	return sessionName + "-vr-agent-token"
+}
+
 // reconcileAgentToken ensures the wolf-agent token Secret exists for session
 // and is controlled by it, so it is garbage-collected with it.
 //
@@ -51,8 +58,12 @@ func agentTokenSecretName(sessionName string) string {
 // run) is replaced: otherwise the new pod could mount the old token just before
 // GC deletes it, and the operator would read a fresh token that never matches.
 func (c *SessionController) reconcileAgentToken(ctx context.Context, session *v1alpha1types.Session) error {
+	return c.reconcileTokenSecret(ctx, session, agentTokenSecretName(session.Name))
+}
+
+// reconcileTokenSecret is reconcileAgentToken for the token Secret name.
+func (c *SessionController) reconcileTokenSecret(ctx context.Context, session *v1alpha1types.Session, name string) error {
 	secrets := c.K8sClient.CoreV1().Secrets(session.Namespace)
-	name := agentTokenSecretName(session.Name)
 
 	existing, err := secrets.Get(ctx, name, metav1.GetOptions{})
 	switch {
@@ -150,12 +161,16 @@ func generateAgentCert() (certPEM, keyPEM []byte, err error) {
 
 // errAgentCertMissing marks a token Secret from before wolf-agent's cert was
 // pinned: its pod serves a cert the operator cannot verify.
-var errAgentCertMissing = stderrors.New("wolf-agent token secret has no serving cert")
+var errAgentCertMissing = stderrors.New("agent token secret has no serving cert")
 
 // agentCredentials reads the bearer token wolf-agent in session's pod expects
 // and the TLS config that pins the cert it serves.
 func (c *SessionController) agentCredentials(ctx context.Context, session *v1alpha1types.Session) (string, *tls.Config, error) {
-	name := agentTokenSecretName(session.Name)
+	return c.tokenCredentials(ctx, session, agentTokenSecretName(session.Name))
+}
+
+// tokenCredentials is agentCredentials from the token Secret name.
+func (c *SessionController) tokenCredentials(ctx context.Context, session *v1alpha1types.Session, name string) (string, *tls.Config, error) {
 	secret, err := c.K8sClient.CoreV1().Secrets(session.Namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to get wolf-agent token secret %s/%s: %w", session.Namespace, name, err)
@@ -175,9 +190,11 @@ func (c *SessionController) agentCredentials(ctx context.Context, session *v1alp
 	}, nil
 }
 
-func podReady(pod *corev1.Pod) bool {
+func podReady(pod *corev1.Pod) bool { return podConditionTrue(pod, corev1.PodReady) }
+
+func podConditionTrue(pod *corev1.Pod, typ corev1.PodConditionType) bool {
 	for _, cond := range pod.Status.Conditions {
-		if cond.Type == corev1.PodReady {
+		if cond.Type == typ {
 			return cond.Status == corev1.ConditionTrue
 		}
 	}

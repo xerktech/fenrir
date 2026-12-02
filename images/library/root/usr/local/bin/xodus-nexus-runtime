@@ -1,0 +1,211 @@
+#!/bin/bash
+# shellcheck shell=bash
+
+# Installs Xodus Nexus's Wine runtime (Xodus Proton) when Nexus has none, and
+# moves it to upstream's newest release when one is published.
+# Nexus installs its backend by itself on first run, but not the runtime:
+# until someone clicks "Install Xodus Runtime" in its Settings, every game
+# launch, including from Moonlight, fails with "Select a Wine/Xodus Proton
+# binary in Settings." (XERK-2289).
+#
+# Run as the desktop user by init-xodus-nexus-runtime, before the desktop
+# starts. It does what Nexus's own installNexus (src/main/runtime.ts) does:
+# the newest release carrying nexus-runtime-*-x86_64.tar.xz in
+# domsvoboda/nexus-runtime, or, only when that repository is missing or has
+# none, xodus-nexus-runtime-*-x86_64.tar.xz in domsvoboda/xodus-nexus, checked
+# against GitHub's published SHA256 and the release's .sha512sum, unpacked
+# into <runtimeRoot>/releases/<name>, then pointed at by current.json, which
+# Nexus reads at start. Paths are absolute under /config; sessions mount the
+# home there too.
+#
+# Updates (XERK-2499): when the newest release differs from the active one, it
+# is installed and current.json moves to it. The release it replaces stays (a
+# session still running may use it); older runtime releases are deleted, as
+# each is ~1.4 GB unpacked and releases are near-daily. A failed check or
+# download keeps the active runtime.
+#
+# Never exits non-zero: any failure leaves Nexus on its current runtime, or
+# asking for one when it has none.
+
+# Nexus's checkNexus order: the runtime repository, then the launcher's own as
+# its fallback, each with its archive prefix.
+sources=("domsvoboda/nexus-runtime nexus-runtime" "domsvoboda/xodus-nexus xodus-nexus-runtime")
+
+active=
+give_up() {
+  if [[ -n "${active}" ]]; then
+    echo "xodus-nexus-runtime: $*; Nexus keeps ${active}" >&2
+  else
+    echo "xodus-nexus-runtime: $*; Nexus will ask for its runtime in Settings" >&2
+  fi
+  exit 0
+}
+
+# Nexus's runtimeRoot setting, else its default.
+root="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["settings"]["runtimeRoot"])' \
+  "${HOME}/.config/xodus-nexus/launcher-state.json" 2>/dev/null)"
+[[ "${root}" == /* ]] || root="${HOME}/.local/share/xodus-nexus/runtimes"
+
+# As Nexus validates a runtime: its wine run with --version exits 0 and says
+# "wine" on stdout or stderr (Nexus reads both).
+valid_wine() {
+  local out
+  [[ -x "$1" ]] && out="$(timeout 60 "$1" --version 2>&1)" && grep -qi wine <<<"${out}"
+}
+
+read -r wine active_name < <(python3 -I -c '
+import json, sys
+p = json.load(open(sys.argv[1]))
+print(p["winePath"], p.get("name") or "")' "${root}/current.json" 2>/dev/null)
+# A working runtime is kept unless a newer release installs cleanly. Its
+# release directory comes from its wine path, which is what a running session
+# uses; pruning is skipped when that is not one of releases/<dir>.
+# Its directory is kept from pruning even when its wine fails: a session may
+# still be running it. The path is normalized first, so "releases/../x" is not
+# taken for releases/x's sibling.
+active_dir="$(python3 -I -c '
+import os, re, sys
+wine, releases = os.path.normpath(sys.argv[1]), os.path.normpath(sys.argv[2])
+parts = os.path.relpath(wine, releases).split(os.sep)
+if len(parts) == 4 and parts[1:] == ["files", "bin", "wine"] and re.fullmatch(r"[A-Za-z0-9._-]+", parts[0]) and parts[0] not in (".", ".."):
+    print(parts[0])' "${wine}" "${root}/releases" 2>/dev/null)"
+if valid_wine "${wine}"; then
+  active="${active_name:-${wine}}"
+fi
+
+releases="$(mktemp)" || give_up "cannot make a temporary file"
+trap 'rm -f "${releases}"' EXIT
+fields=
+for source in "${sources[@]}"; do
+  read -r repo prefix <<<"${source}"
+  status="$(curl -sSL --max-time 30 -o "${releases}" -w '%{http_code}' \
+    "https://api.github.com/repos/${repo}/releases?per_page=30")" || status=000
+  # As Nexus does: a missing runtime repository falls back; any other failure stops.
+  if [[ "${status}" == 404 && "${repo}" == */nexus-runtime ]]; then continue; fi
+  [[ "${status}" == 200 ]] || give_up "cannot read ${repo}'s releases (HTTP ${status})"
+  # The release Nexus would pick (newest publication: runtime tags don't sort),
+  # checked further here. Prints the archive's name, the tag, its URL, size and
+  # SHA256, and the checksum file's URL, tab-separated.
+  fields="$(python3 -I -c '
+import datetime, json, re, sys
+prefix = sys.argv[1]
+
+
+def published(r):
+    try:
+        return datetime.datetime.fromisoformat(r["published_at"].replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return float("-inf")
+
+
+# Exit 1: no release Nexus would take (Nexus falls back to the next repository).
+# Exit 2: an unreadable or misshapen list, or the release Nexus would take fails
+# the checks here. Nexus throws on most bad lists and installs that release, so
+# stopping here, never installing an older fallback, is the safe side of both.
+try:
+    pick, newest = None, float("-inf")
+    for r in json.load(sys.stdin):
+        if r.get("draft") or r.get("prerelease"):
+            continue
+        # As Nexus picks: the name pattern, then https archive and .sha512sum
+        # URLs, newest publication first (the first one seen on a tie).
+        assets = [a for a in r.get("assets") or []]
+        names = {a.get("name"): a for a in assets}
+        for a in assets:
+            name, url = a.get("name"), a.get("browser_download_url")
+            if not isinstance(name, str) or not re.fullmatch(re.escape(prefix) + r"-[A-Za-z0-9._-]+-x86_64\.tar\.xz", name):
+                continue
+            s = names.get(name.removesuffix(".tar.xz") + ".sha512sum")
+            if not isinstance(url, str) or not url.startswith("https://") or s is None or \
+                    not isinstance(s.get("browser_download_url"), str) or not s["browser_download_url"].startswith("https://"):
+                continue
+            if pick is None or published(r) > newest:
+                pick, newest = (r, a, s), published(r)
+            break
+except Exception:
+    sys.exit(2)
+if pick is None:
+    sys.exit(1)
+r, a, s = pick
+tag, url, size, digest = r.get("tag_name"), a["browser_download_url"], a.get("size"), a.get("digest")
+sum_url = s["browser_download_url"]
+if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9._-]+", tag) or \
+        not url.startswith("https://github.com/") or not sum_url.startswith("https://github.com/") or \
+        not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) or \
+        type(size) is not int or not 0 < size < 4 << 30:
+    sys.exit(2)
+print(a["name"], tag, url, size, digest.removeprefix("sha256:"), sum_url, sep="\t")
+' "${prefix}" <"${releases}" 2>/dev/null)" && break
+  found=$?
+  # Fall back only as Nexus does, when the runtime repository has no release it
+  # would take; a bad list or a release that fails the checks here stops.
+  [[ "${found}" == 1 && "${repo}" == */nexus-runtime ]] ||
+    give_up "cannot find a verifiable runtime release in ${repo}"
+done
+[[ -n "${fields}" ]] || give_up "cannot find a verifiable runtime release"
+IFS=$'\t' read -r name tag url size sha sum_url <<<"${fields}"
+release="${name%-x86_64.tar.xz}"
+if [[ -n "${active}" && "${release}" == "${active_dir}" ]]; then
+  echo "xodus-nexus-runtime: Nexus's runtime ${release} is up to date"
+  exit 0
+fi
+
+mkdir -p "${root}/releases" || give_up "cannot create ${root}"
+staging="$(mktemp -d "${root}/.staging-direwolf-XXXXXX")" || give_up "cannot make a staging directory"
+trap 'rm -rf "${staging}" "${releases}"' EXIT
+archive="${staging}/${name}"
+
+echo "xodus-nexus-runtime: downloading ${name}"
+curl -fsSL --max-time 1500 --max-filesize "${size}" -o "${archive}" "${url}" || give_up "cannot download ${name}"
+echo "${sha}  ${archive}" | sha256sum -c --status - || give_up "${name} does not match its published SHA256"
+# As Nexus checks it: one line naming exactly this archive.
+sum="$(curl -fsSL --max-time 30 --max-filesize 4096 "${sum_url}")" || give_up "cannot download ${name}'s .sha512sum"
+sum="$(sed -nE "s/^([a-fA-F0-9]{128})[ \t]+\*?(.+)\$/\1 \2/p" <<<"${sum}")"
+[[ "${sum#* }" == "${name}" ]] || give_up "the .sha512sum does not name ${name}"
+echo "${sum%% *}  ${archive}" | sha512sum -c --status - || give_up "${name} does not match its .sha512sum"
+
+# One top-level directory named like a runtime; no absolute or .. paths.
+top="$(tar -tJf "${archive}" 2>/dev/null | python3 -I -c '
+import re, sys
+entries = [e for e in sys.stdin.read().split("\n") if e]
+tops = {e.split("/")[0] for e in entries}
+if not entries or len(tops) != 1 or any(e.startswith("/") or ".." in e.split("/") for e in entries):
+    sys.exit(1)
+top = tops.pop()
+if not re.fullmatch(r"(proton-xodus-|xodus-nexus-runtime-|nexus-runtime-)[A-Za-z0-9._-]+", top):
+    sys.exit(1)
+print(top)
+')" || give_up "${name} has an unexpected layout"
+
+echo "xodus-nexus-runtime: unpacking ${name}"
+{ mkdir "${staging}/x" && tar -xJf "${archive}" --no-same-owner -C "${staging}/x"; } || give_up "cannot unpack ${name}"
+valid_wine "${staging}/x/${top}/files/bin/wine" || give_up "the unpacked wine fails --version"
+if [[ ! -e "${root}/releases/${release}" ]]; then
+  mv "${staging}/x/${top}" "${root}/releases/${release}" || give_up "cannot install ${release}"
+fi
+wine="${root}/releases/${release}/files/bin/wine"
+valid_wine "${wine}" || give_up "the installed wine fails --version"
+
+# Written whole, then renamed over, as Nexus writes it.
+python3 -I -c '
+import datetime, json, os, sys
+release, wine, tag, path = sys.argv[1:]
+fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    json.dump({"name": release, "winePath": wine, "commit": tag,
+               "installedAt": datetime.datetime.now(datetime.timezone.utc).isoformat()}, f, indent=2)
+os.replace(path + ".tmp", path)
+' "${release}" "${wine}" "${tag}" "${root}/current.json" || give_up "cannot write current.json"
+echo "xodus-nexus-runtime: installed ${release}${active:+, replacing ${active}}"
+# A working runtime outside releases/: which directory a session uses is unknown.
+[[ -z "${active}" || -n "${active_dir}" ]] || exit 0
+
+# Older runtime releases go: everything but the new one and the one it
+# replaced. Only runtime-named directories; nothing outside releases/.
+for dir in "${root}"/releases/*; do
+  base="${dir##*/}"
+  [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+  [[ "${base}" =~ ^(proton-xodus-|xodus-nexus-runtime-|nexus-runtime-)[A-Za-z0-9._-]+$ ]] || continue
+  [[ "${base}" == "${release}" || "${base}" == "${active_dir}" ]] && continue
+  rm -rf -- "${dir}" && echo "xodus-nexus-runtime: removed ${base}"
+done

@@ -24,11 +24,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/klog/v2"
 	"k8s.io/streaming/pkg/httpstream"
 
 	v1alpha1types "games-on-whales.github.io/direwolf/pkg/api/v1alpha1"
@@ -92,8 +94,10 @@ func newLibraryFixture(t *testing.T, k8sObjs []runtime.Object, dwObjs ...runtime
 		Namespace:     libraryTestNS,
 		K8sClient:     f.k8s,
 		SessionClient: f.dw.DirewolfV1alpha1().Sessions(libraryTestNS),
+		UserClient:    f.dw.DirewolfV1alpha1().Users(libraryTestNS),
 		Exec:          f.exec.exec,
 		now:           func() time.Time { return libraryTestNow },
+		downloads:     map[types.UID]downloadProgress{},
 		LibraryControllerOptions: LibraryControllerOptions{
 			Image:        "library:test",
 			HomePVC:      "steam-home",
@@ -135,6 +139,15 @@ func libraryPod(lastActivity time.Duration, ready bool) *corev1.Pod {
 				libraryActivityAnnotation: libraryTestNow.Add(-lastActivity).Format(time.RFC3339),
 			},
 		},
+		// The shared claims newLibraryFixture configures: other claims are drift.
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{
+			{Name: libraryHomeVolume, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "steam-home"},
+			}},
+			{Name: libraryGamesVolume, VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "games"},
+			}},
+		}},
 		Status: corev1.PodStatus{
 			PodIP:      "10.0.0.9",
 			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}},
@@ -247,7 +260,7 @@ func TestLibraryIdleRule(t *testing.T) {
 			f := newLibraryFixture(t, []runtime.Object{pod})
 			f.exec.steam, f.exec.heroic, f.exec.err = tc.steam, tc.heroic, tc.execErr
 
-			requeue, err := f.library.reconcileIdle(context.Background(), pod)
+			requeue, err := f.library.reconcileIdle(context.Background(), pod, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -412,7 +425,7 @@ func TestLibraryStopDeletesEvenIfShutdownFails(t *testing.T) {
 		return "", nil
 	}
 
-	if _, err := f.library.reconcileIdle(context.Background(), pod); err != nil {
+	if _, err := f.library.reconcileIdle(context.Background(), pod, true); err != nil {
 		t.Fatal(err)
 	}
 	if f.podExists(t) {
@@ -507,7 +520,7 @@ func TestLibraryStopRelinksSteamForSessions(t *testing.T) {
 	pod := libraryPod(time.Hour, true)
 	f := newLibraryFixture(t, []runtime.Object{pod})
 
-	if _, err := f.library.reconcileIdle(context.Background(), pod); err != nil {
+	if _, err := f.library.reconcileIdle(context.Background(), pod, true); err != nil {
 		t.Fatal(err)
 	}
 	if f.exec.shutdowns != 1 || f.exec.relinks != 1 {
@@ -521,13 +534,18 @@ func TestLibraryStopRelinksSteamForSessions(t *testing.T) {
 func TestLibraryEnsurePodStartsLibrary(t *testing.T) {
 	f := newLibraryFixture(t, nil)
 
-	pod, busy, err := f.library.EnsurePod(context.Background())
+	pod, busy, err := f.library.EnsurePod(context.Background(), f.library.LibraryFor(nil))
 	if err != nil || busy != "" {
 		t.Fatalf("EnsurePod = busy %q, err %v", busy, err)
 	}
 
 	if pod.Labels[v1alpha1types.LibraryPodLabel] != v1alpha1types.LibraryPodLabelValue {
 		t.Error("Library pod lacks the label moonlight-proxy's busy check selects on")
+	}
+	// Its programs' loopback listeners (Steam's, Battle.net's client and
+	// Agent, XERK-2362) must stay the pod's own, not the node's.
+	if pod.Spec.HostNetwork {
+		t.Error("Library pod is host-networked")
 	}
 	if pod.Spec.NodeSelector["kubernetes.io/hostname"] != "talos04.xerktech.com" || len(pod.Spec.Tolerations) != 1 {
 		t.Errorf("Library pod not pinned to the session node: %v %v", pod.Spec.NodeSelector, pod.Spec.Tolerations)
@@ -562,6 +580,34 @@ func TestLibraryEnsurePodStartsLibrary(t *testing.T) {
 	if env["SELKIES_DESKTOP"] != "true" {
 		t.Errorf("Library SELKIES_DESKTOP = %q, want true (the taskbar)", env["SELKIES_DESKTOP"])
 	}
+	if env["BATTLENET_GAMES"] != "/games/battlenet" {
+		t.Errorf("Library BATTLENET_GAMES = %q, want the games volume's /games/battlenet", env["BATTLENET_GAMES"])
+	}
+	// Set even with no addons listed, so the last one listed is uninstalled.
+	if env["WOW_ADDONS"] != "[]" {
+		t.Errorf("Library WOW_ADDONS = %q, want [] with no addons configured", env["WOW_ADDONS"])
+	}
+	if _, ok := env["CURSEFORGE_API_KEY"]; ok {
+		t.Error("Library has CURSEFORGE_API_KEY with no curseforge addon listed")
+	}
+	// A curseforge addon brings the API key, optional, from its Secret.
+	f.library.WoWAddons = []WoWAddon{{Name: "Baganator", Source: WoWAddonSource{Type: "curseforge", Project: 914482}, Flavors: []string{"retail"}}}
+	var keyFrom *corev1.SecretKeySelector
+	for _, e := range f.library.buildPod(f.library.LibraryFor(nil)).Spec.Containers[0].Env {
+		if e.Name == "CURSEFORGE_API_KEY" && e.ValueFrom != nil {
+			keyFrom = e.ValueFrom.SecretKeyRef
+		}
+	}
+	if keyFrom == nil || keyFrom.Name != wowAddonsCurseForgeSecret || keyFrom.Key != "apiKey" || keyFrom.Optional == nil || !*keyFrom.Optional {
+		t.Errorf("Library CURSEFORGE_API_KEY from %+v, want optional %s/apiKey", keyFrom, wowAddonsCurseForgeSecret)
+	}
+	// An unreadable list leaves it unset: read as none, it would uninstall them all.
+	f.library.WoWAddonsInvalid = true
+	for _, e := range f.library.buildPod(f.library.LibraryFor(nil)).Spec.Containers[0].Env {
+		if e.Name == "WOW_ADDONS" {
+			t.Errorf("Library WOW_ADDONS = %q with an unreadable list, want it unset", e.Value)
+		}
+	}
 	if env["PUID"] != "1000" || env["PGID"] != "1000" {
 		t.Errorf("Library runs as PUID %q PGID %q, want the sessions' 1000:1000", env["PUID"], env["PGID"])
 	}
@@ -575,7 +621,7 @@ func TestLibraryEnsurePodStartsLibrary(t *testing.T) {
 	}
 
 	// A second visit finds the same pod rather than creating another.
-	again, _, err := f.library.EnsurePod(context.Background())
+	again, _, err := f.library.EnsurePod(context.Background(), f.library.LibraryFor(nil))
 	if err != nil || again.UID != pod.UID {
 		t.Errorf("second EnsurePod = %v, %v; want the existing pod", again, err)
 	}
@@ -600,7 +646,7 @@ func TestLibraryEnsurePodRefusedWhileGameRuns(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLibraryFixture(t, tc.k8sObjs, tc.dwObjs...)
 
-			pod, busy, err := f.library.EnsurePod(context.Background())
+			pod, busy, err := f.library.EnsurePod(context.Background(), f.library.LibraryFor(nil))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -624,7 +670,7 @@ func TestLibraryEnsurePodBacksOutOfRacingLaunch(t *testing.T) {
 		return false, nil, err //nolint:wrapcheck // test reactor
 	})
 
-	pod, busy, err := f.library.EnsurePod(context.Background())
+	pod, busy, err := f.library.EnsurePod(context.Background(), f.library.LibraryFor(nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,7 +691,20 @@ func (f *libraryFixture) server(t *testing.T, pods ...*corev1.Pod) *LibraryServe
 		}
 	}
 	lister := generic.NewLister[*corev1.Pod](indexer).Namespaced(libraryTestNS)
-	return NewLibraryServer(f.library, lister, []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}, []byte(testLibrarySecret))
+	// The Users the page resolves the username header to: the fixture's.
+	userIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	users, err := f.dw.DirewolfV1alpha1().Users(libraryTestNS).List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range users.Items {
+		if err := userIndexer.Add(&users.Items[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return NewLibraryServer(f.library, lister,
+		generic.NewLister[*v1alpha1types.User](userIndexer).Namespaced(libraryTestNS), DefaultLibraryUserHeader,
+		[]netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}, []byte(testLibrarySecret))
 }
 
 const testLibrarySecret = "0123456789abcdef0123456789abcdef"
@@ -752,7 +811,7 @@ func TestLibraryServer(t *testing.T) {
 	})
 	t.Run("ready pod is proxied", func(t *testing.T) {
 		f := newLibraryFixture(t, nil)
-		wantPassword, err := f.library.AuthPassword(context.Background())
+		wantPassword, err := f.library.AuthPassword(context.Background(), "")
 		if err != nil || wantPassword == "" {
 			t.Fatalf("AuthPassword = %q, %v", wantPassword, err)
 		}
@@ -783,24 +842,24 @@ func TestLibraryServer(t *testing.T) {
 			if err != nil {
 				return nil, err //nolint:wrapcheck // test dialer
 			}
-			return &activityConn{Conn: conn, touch: s.touch}, nil
+			return &activityConn{Conn: conn, touch: s.state("").touch}, nil
 		}
 
 		rec := serveLibrary(s, "10.1.0.5:5555", http.Header{"Authorization": {"Basic YWJjOndyb25n"}})
 		if rec.Body.String() != "selkies" {
 			t.Errorf("HTTP %d %q, want the pod's page", rec.Code, rec.Body.String())
 		}
-		if s.lastSeen.Load() == 0 {
+		if s.state("").lastSeen.Load() == 0 {
 			t.Error("proxied traffic not counted as activity")
 		}
-		if s.lastVisit.Load() != 0 {
+		if s.state("").lastVisit.Load() != 0 {
 			t.Error("a request the user did not open counted as a visit")
 		}
 		// A page load the user asked for restarts the MaxRuntime clock.
 		if rec = serveLibrary(s, "10.1.0.5:5555", userVisit); rec.Body.String() != "selkies" {
 			t.Errorf("user visit: HTTP %d %q, want the pod's page", rec.Code, rec.Body.String())
 		}
-		if s.lastVisit.Load() == 0 {
+		if s.state("").lastVisit.Load() == 0 {
 			t.Error("user-opened page load not counted as a visit")
 		}
 		if _, err = f.k8s.CoreV1().Pods(libraryTestNS).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
@@ -826,17 +885,17 @@ func TestLibraryServer(t *testing.T) {
 		// Another replica records a later visit; this one's traffic must not
 		// write its older visit back over it.
 		later := time.Now().Add(time.Hour)
-		if err = f.library.RecordActivity(context.Background(), later, later); err != nil {
+		if err = f.library.RecordActivity(context.Background(), "", later, later); err != nil {
 			t.Fatal(err)
 		}
-		s.lastSeen.Add(1)
+		s.state("").lastSeen.Add(1)
 		s.flushActivity(context.Background())
 		if got, want := visitAnnotation(), later.UTC().Format(time.RFC3339); got != want {
 			t.Errorf("visit after a stale replica's flush = %s, want %s", got, want)
 		}
 		// A new visit with no new traffic is still flushed.
 		newer := later.Add(time.Hour)
-		s.lastVisit.Store(newer.UnixNano())
+		s.state("").lastVisit.Store(newer.UnixNano())
 		s.flushActivity(context.Background())
 		if got, want := visitAnnotation(), newer.UTC().Format(time.RFC3339); got != want {
 			t.Errorf("visit-only flush = %s, want %s", got, want)
@@ -845,7 +904,7 @@ func TestLibraryServer(t *testing.T) {
 		// A pod started with another password: the stale cache is dropped on
 		// the 401 and the next request re-reads the Secret.
 		stale := "stale"
-		s.password.Store(&stale)
+		s.state("").password.Store(&stale)
 		rec = serveLibrary(s, "10.1.0.5:5555", nil)
 		if rec.Code != http.StatusUnauthorized || rec.Header().Get("WWW-Authenticate") != "" {
 			t.Errorf("stale password: HTTP %d, WWW-Authenticate %q; want a 401 without a browser prompt", rec.Code, rec.Header().Get("WWW-Authenticate"))
@@ -863,7 +922,7 @@ func TestLibraryStopRechecksFreshActivity(t *testing.T) {
 	fresh := libraryPod(time.Minute, true)
 	f := newLibraryFixture(t, []runtime.Object{fresh})
 
-	requeue, err := f.library.reconcileIdle(context.Background(), stale)
+	requeue, err := f.library.reconcileIdle(context.Background(), stale, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -964,12 +1023,12 @@ func TestPodExecutorRetriesUpgradeFailure(t *testing.T) {
 	}
 }
 
-// moonlight-proxy's "Close Library" tile only deletes the pod, so the pod
-// itself must shut Steam down and relink its home first, and the kubelet must
-// wait for that before SIGKILL.
+// A delete that skips stop() (manual, drain, eviction) leaves the pod itself
+// to shut Steam down and relink its home first, and the kubelet must wait for
+// that before SIGKILL.
 func TestLibraryPodShutsSteamDownOnAnyDelete(t *testing.T) {
 	f := newLibraryFixture(t, nil)
-	pod := f.library.buildPod()
+	pod := f.library.buildPod(f.library.LibraryFor(nil))
 
 	if g := pod.Spec.TerminationGracePeriodSeconds; g == nil || time.Duration(*g)*time.Second < 60*time.Second+libraryExecTimeout {
 		t.Errorf("terminationGracePeriodSeconds = %v, want room for the 60s Steam shutdown and the relink", g)
@@ -1000,5 +1059,43 @@ func TestLibraryPodShutsSteamDownOnAnyDelete(t *testing.T) {
 	want := strings.Join(append(slices.Clone(steamRelinkCommand[1:]), ""), "\n")
 	if string(got) != want {
 		t.Errorf("preStop relink args = %q, want %q", got, want)
+	}
+}
+
+// A request naming no user gets the shared Library, as documented, but a
+// misspelt --library-user-header would silently do that to everyone: the
+// first such request logs one warning naming the flag.
+func TestLibraryWarnsOnceWithoutUserHeader(t *testing.T) {
+	out := captureKlog(t)
+	s := newLibraryFixture(t, nil).server(t)
+	const warning = "named no user"
+
+	// Refused requests never reach the library choice.
+	serveLibrary(s, "10.2.0.5:5555", nil)
+	serveLibrary(s, "10.1.0.5:5555", http.Header{LibraryProxySecretHeader: {"nope"}})
+	// The header present, even empty, names the (no) user.
+	serveLibrary(s, "10.1.0.5:5555", http.Header{http.CanonicalHeaderKey(DefaultLibraryUserHeader): {""}})
+	klog.Flush()
+	if strings.Contains(out.String(), warning) {
+		t.Fatalf("warned before a request without the header:\n%s", out)
+	}
+
+	// klog writes a warning once per severity at or below it, so count
+	// lines after the first request rather than expecting exactly one.
+	serveLibrary(s, "10.1.0.5:5555", userVisit)
+	klog.Flush()
+	first := strings.Count(out.String(), warning)
+	if first == 0 {
+		t.Fatalf("no warning for a request without the header:\n%s", out)
+	}
+	for range 3 {
+		serveLibrary(s, "10.1.0.5:5555", userVisit)
+	}
+	klog.Flush()
+	if n := strings.Count(out.String(), warning); n != first {
+		t.Fatalf("warned again: %d lines, want %d:\n%s", n, first, out)
+	}
+	if !strings.Contains(out.String(), "--library-user-header") {
+		t.Errorf("warning does not name the flag:\n%s", out)
 	}
 }

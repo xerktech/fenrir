@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"reflect"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -43,6 +44,7 @@ func TestCatalogueRefreshFollowsBaseApp(t *testing.T) {
 	for _, name := range []string{"steam-base", "heroic-base"} {
 		base := f.app(t, name)
 		base.Spec.Template.Spec.Containers[0].Image = "new:2"
+		base.Spec.RequireAppPod = true
 		f.update(t, base)
 	}
 	fetchedBefore := len(f.fetched)
@@ -53,6 +55,10 @@ func TestCatalogueRefreshFollowsBaseApp(t *testing.T) {
 	dota = f.app(t, "steam-570")
 	if img := dota.Spec.Template.Spec.Containers[0].Image; img != "new:2" {
 		t.Errorf("steam-570 image = %q, want the base App's new:2", img)
+	}
+	// Battle.net's loopback listeners rely on it (XERK-2362).
+	if !dota.Spec.RequireAppPod {
+		t.Error("steam-570 lost the base App's requireAppPod")
 	}
 	if !dota.Spec.Hidden || dota.Spec.GPU == nil || dota.Spec.GPU.Memory != nil {
 		t.Errorf("per-game settings not kept: hidden=%v gpu=%+v", dota.Spec.Hidden, dota.Spec.GPU)
@@ -186,7 +192,7 @@ func TestBaseAppChanges(t *testing.T) {
 	dw := dwfake.NewSimpleClientset(baseApp("steam-base", nil), baseApp("firefox", nil))
 	factory := generatedinformers.NewSharedInformerFactory(dw, 0)
 	informer := factory.Direwolf().V1alpha1().Apps().Informer()
-	changed, err := BaseAppChanges(informer, "steam-base", "")
+	changed, err := baseAppChanges(informer, "steam-base", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -279,4 +285,53 @@ func TestCatalogueRunRefreshOnSignal(t *testing.T) {
 		t.Fatal("RunRefresh did not take the change signal")
 	}
 	waitFor("a refresh on the change signal", imageIs("steam:3"))
+}
+
+// A Nexus App's ID goes into its launch line, so a refresh accepts only what
+// a scan would: 16 lowercase hex digits, matching the App's name.
+func TestCatalogueGameOfNexusID(t *testing.T) {
+	app := func(name, id string) *v1alpha1types.App {
+		a := baseApp(name, nil)
+		a.Labels = map[string]string{v1alpha1types.CatalogueLabel: v1alpha1types.CatalogueStoreNexus}
+		a.Annotations = map[string]string{catalogueIDAnnotation: id}
+		return a
+	}
+	if _, err := catalogueGameOf(app("nexus-3f2a9c1e7b4d5a60", "3f2a9c1e7b4d5a60")); err != nil {
+		t.Errorf("valid Nexus App rejected: %v", err)
+	}
+	for _, tc := range []struct{ name, id string }{
+		{catalogueAppName("nexus", "3f2a;reboot"), "3f2a;reboot"},
+		{catalogueAppName("nexus", "3F2A9C1E7B4D5A60"), "3F2A9C1E7B4D5A60"},
+		{"nexus-0000000000000000", "3f2a9c1e7b4d5a60"},
+	} {
+		if _, err := catalogueGameOf(app(tc.name, tc.id)); err == nil {
+			t.Errorf("forged Nexus App %s (ID %q) accepted", tc.name, tc.id)
+		}
+	}
+}
+
+// A Catalogue watches every base App it syncs from: one left out would reach
+// its games only on the periodic refresh. Each CatalogueOptions field is set
+// alone, so a launcher added to the struct but not to baseApps fails here.
+func TestCatalogueBaseAppChangesWatchesEveryBase(t *testing.T) {
+	fields := reflect.VisibleFields(reflect.TypeFor[CatalogueOptions]())
+	for _, field := range fields {
+		t.Run(field.Name, func(t *testing.T) {
+			var options CatalogueOptions
+			reflect.ValueOf(&options).Elem().FieldByIndex(field.Index).SetString("the-base")
+			dw := dwfake.NewSimpleClientset(baseApp("the-base", nil))
+			factory := generatedinformers.NewSharedInformerFactory(dw, 0)
+			informer := factory.Direwolf().V1alpha1().Apps().Informer()
+			changed, err := NewCatalogue(dw.DirewolfV1alpha1().Apps(libraryTestNS), nil, "", options).BaseAppChanges(informer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			factory.Start(t.Context().Done())
+			select {
+			case <-changed:
+			case <-time.After(2 * time.Second):
+				t.Errorf("no signal for the App named by %s", field.Name)
+			}
+		})
+	}
 }

@@ -36,8 +36,11 @@ paths:
   - `$home/.local/share/Steam` is a link to the sessions' install (see `library.md`); the
     scan reads through it, so keep `tar -h` and never resolve or reject that link.
   - A launcher whose base App is missing is skipped: its Apps stay, never "uninstalled".
-  - Only Apps labelled `direwolf/catalogue=<store>` are ever updated or deleted.
-- Generated Apps are a copy of `--catalogue-steam-app` / `--catalogue-heroic-app`.
+  - Only Apps labelled `direwolf/catalogue=<store>` are ever updated or deleted, and a scan only
+    those of its own library (`direwolf/library-owner=<user>`, absent for the shared one).
+  - A User's own-library Apps are named `<user>-<store>-<id>` and keep the shared ID's Moonlight
+    ID; `AppVisibleTo` shows and launches only the right one (proxy and operator both check).
+- Generated Apps are a copy of their store's `--catalogue-<store>-app` base App.
   - The base App's container must run `$DIREWOLF_LAUNCH_COMMAND` (a shell command line).
   - The base should be `hidden: true`; copies reset `hidden` to false on create.
   - `hidden` and `gpu` are per-game settings: set from the base on create, then the user's.
@@ -45,8 +48,15 @@ paths:
   - A base App change also reaches existing copies without a scan (XERK-1963): `RunRefresh`
     (leader, on `BaseAppChanges` and every `catalogueRefreshInterval`) re-copies the base.
     It reads each game back from its App; the ID annotation goes into a shell line, so it is
-    checked as a scan would and must still give the App's name. It creates/deletes nothing.
+    checked as a scan would and must still give the App's name. It creates nothing.
+  - Refresh deletes only Apps of a User's own library whose User is gone or lacks `spec.library`
+    (XERK-2502): that Library never scans again. The User is read live, not from the informer
+    (a lagging watch would delete a new User's Apps); a failed read deletes nothing.
+    Tests: `TestCatalogueRefreshDeletesOrphanedOwnApps`.
     Tests: `catalogue_refresh_test.go`.
+  - `Catalogue.BaseAppChanges` watches the names from `baseApps`, the list `bases` syncs from:
+    a launcher added to `CatalogueOptions` but not there fails
+    `TestCatalogueBaseAppChangesWatchesEveryBase`.
   - Refresh lists in pages (`catalogueRefreshPageSize`): every App carries its cover, and one
     LIST of 300 with 200 KB covers held ~140 MiB at once, beside the App informer's copy
     (256Mi operator limit).
@@ -65,6 +75,50 @@ paths:
     which kills the whole operator, not just the scan.
   - The art client dials public addresses only (`publicAddressOnly`), and covers are capped at
     4096px a side (moonlight-proxy decodes them on every request).
+- Xodus Nexus (`--catalogue-nexus-app`, store `nexus`): the scan reads
+  `~/.config/xodus-nexus/launcher-state.json`. Electron names userData after the packaged
+  app.asar's package.json `name`; it has no `productName`, so not "Xodus Nexus" (seen at runtime).
+  - Only `installState: "ready"` games get an App; `incomplete` is a download in progress.
+  - A missing file is no games; a file with no `games` list fails the scan. An empty list is
+    no games: Nexus writes the file atomically (temp + rename), so it is never torn.
+  - IDs must match `nexusGameID` (16 lowercase hex, Nexus's own `validId`): they go into the
+    launch line `xodus-nexus --launch-game <id>`, which runs the game with no launcher window
+    and quits when it exits, ending the session.
+  - Covers come from `coverUrl`/`heroUrl` (Microsoft Store CDN, often scheme-relative `//`).
+    `coverDataUrl` (an inline data: URL) is ignored: art is only ever fetched from `artHosts`.
+  - `coverUrl` is the Store's square BoxArt, which Moonlight's portrait tiles squash. So the
+    game's `storeId` is looked up in the public Store catalog (`storeCatalogURL`, a fixed host;
+    reply capped) for its Poster (asked at 600x900: full size can pass 1 MiB), then
+    BrandedKeyArt, tried ahead of Nexus's own (XERK-2296). Lookups are cached per product
+    (`storeCatalogTTL`; a failure for `catalogueArtRetry`). Tests: `TestCatalogueNexus*Poster`,
+    `TestParseStoreArt`, `TestStoreArtRequestAndLimits`.
+  - The scan archives a copy of the state with each `coverDataUrl` blanked: Nexus inlines logos
+    up to ~4 MB of base64, so a few dozen games pass `catalogueMaxStoreBytes`, and an over-cap
+    file fails the scan for every store. `LC_ALL=C` and no capture group keep the sed within the
+    scan timeout. Tests: `TestCatalogueScanStripsNexusInlineCovers`.
+- Battle.net (`--catalogue-battlenet-app`, store `battlenet`, XERK-2364): the scan reads the
+  Agent's `product.db` in the Library's prefix (`battlenetProductDB`), a protobuf.
+  - `protoWalk` is a bounded, non-recursive decoder (no protobuf dependency). Field numbers are
+    Lutris's ProductDb.proto: uid 1; installed at 4 → 1 → 1 (confirmed on a live file).
+  - Absent is no games; empty, torn, or a known field in another wire type fails the scan.
+  - Only installed uids in `battlenetProducts` get an App; others are logged and skipped.
+    That table must equal `launch-battlenet`'s case list (`TestBattlenetProductsLaunchable`):
+    an App launch-battlenet refuses only ends its session. Add a game to both at once.
+  - The battlenet image's startup reads the uid from `BATTLENET_PRODUCT`, never a shell line, so
+    syncApp sets it beside `$DIREWOLF_LAUNCH_COMMAND` (`/opt/direwolf/launch-battlenet <uid>`).
+  - Covers are fixed URLs in `battlenetProducts`, best first (exact hosts in `artHosts`).
+    WoW's is Wikipedia's copy of the Midnight box art: Blizzard's sites publish no portrait
+    cover with the logo. Blizzard's textless key art is the fallback.
+  - No two products share an art URL (`TestBattlenetProductsLaunchable`): WoW Forever reusing
+    retail's cover showed as two identical tiles. Forever's is its Blizzard page's key art.
+  - A product's `logo` is drawn across the top of its art (`withLogo`), for a game whose only
+    portrait art is textless (Forever). The annotation records art and logo URLs, so adding or
+    changing a logo re-fetches. A logo that fails stores nothing (not textless art) and is what
+    `artFailed` records. Scale with `ApproxBiLinear` (kernel scalers need hundreds of MB), and
+    decode no image over `logoCoverMaxPixels`: two 4096² 16-bit PNGs decoded are 256 MiB.
+    Tests: `TestCatalogueArtDrawsBattlenetLogo`.
+  - Art fetches send `artUserAgent`: Wikimedia answers Go's default User-Agent with 403.
+  - Tests: `catalogue_battlenet_test.go` (fixture product.db in `testdata/catalogue`).
 - The CRD rejects an empty `appAssetWebP` (the fake clientset doesn't): a catalogue App shows
   the base App's cover until its own is fetched.
 - A name held by a hand-made App is never overwritten; that game is skipped, with an error.

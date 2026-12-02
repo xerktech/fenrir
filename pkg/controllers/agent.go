@@ -3,8 +3,14 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/r3labs/sse/v2"
@@ -12,6 +18,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"games-on-whales.github.io/direwolf/pkg/fakeudev"
+	"games-on-whales.github.io/direwolf/pkg/inputbridge"
 	"games-on-whales.github.io/direwolf/pkg/wolfapi"
 )
 
@@ -32,6 +39,9 @@ type Agent struct {
 	// Where hotplugged devices are published; InputDevPath and
 	// UdevDataPath outside tests.
 	inputDevPath, udevDataPath string
+	// Publishes the /dev/input nodes: the input-bridge sidecar when the App
+	// runs in its own pod (UseInputBridge), else nil: mknod into inputDevPath.
+	bridge deviceNodes
 
 	// Bounds of the delay before resubscribing after Wolf's event stream
 	// ends or a subscribe fails. A stream that stayed up for maxDelay resets
@@ -43,6 +53,25 @@ type Agent struct {
 	subscribeFailed func(error)
 
 	lobby *lobbyJoiner
+
+	// Serializes publishing and removing devices, including
+	// pruneGoneDevices, which runs on its own goroutine: a prune between a
+	// plug's node and its record would drop the new node.
+	devicesMu sync.Mutex
+	// The devices whose nodes are published, by node DEVPATH, for
+	// pruneGoneDevices; sysDevChar is /sys/dev/char outside tests, "" to
+	// prune nothing, every pruneInterval.
+	published     map[string]publishedDevice
+	sysDevChar    string
+	pruneInterval time.Duration
+}
+
+// publishedDevice is what a plug published for one /dev/input node: Wolf's
+// udev events for its device (to announce its removal) and its udev entries.
+type publishedDevice struct {
+	node     map[string]string
+	events   []map[string]string
+	hwdbFile []string
 }
 
 func NewAgent(
@@ -56,10 +85,80 @@ func NewAgent(
 		minResubscribeDelay: 200 * time.Millisecond,
 		maxResubscribeDelay: 10 * time.Second,
 		subscribeFailed:     utilruntime.HandleError,
+		sysDevChar:          "/sys/dev/char",
+		pruneInterval:       time.Second,
 	}
 	res.lobby = &lobbyJoiner{client: wolfClient, settle: lobbyJoinSettle, unplug: res.handleDeviceUnplug}
 
 	return res
+}
+
+// deviceNodes publishes the /dev/input nodes of hotplugged devices.
+// and their udev database entries.
+type deviceNodes interface {
+	Create(props map[string]string) error
+	Remove(props map[string]string) error
+	WriteHwDB(filename string, content []string) error
+	RemoveHwDB(filename string) error
+	// Announce broadcasts a udev event where the App hears it, once its node
+	// and entry are published. A no-op in one session pod: the App shares the
+	// node's network namespace, where its udevd announces Wolf's devices.
+	Announce(props map[string]string) error
+	// Clear drops every node and entry.
+	Clear() error
+}
+
+// dirNodes writes into volumes the App's containers share: mknod into dev,
+// udev entries into udev.
+type dirNodes struct{ dev, udev string }
+
+func (d dirNodes) Create(props map[string]string) error {
+	return wrapNodeErr(fakeudev.CreateDeviceNode(d.dev, props))
+}
+
+func (d dirNodes) Remove(props map[string]string) error {
+	return wrapNodeErr(fakeudev.RemoveDeviceNode(d.dev, props))
+}
+
+func (d dirNodes) WriteHwDB(filename string, content []string) error {
+	return wrapNodeErr(fakeudev.WriteHwDbEntry(d.udev, filename, content))
+}
+
+func (d dirNodes) RemoveHwDB(filename string) error {
+	return wrapNodeErr(fakeudev.RemoveHwDbEntry(d.udev, filename))
+}
+
+func (d dirNodes) Announce(map[string]string) error { return nil }
+
+func (d dirNodes) Clear() error {
+	return wrapNodeErr(errors.Join(fakeudev.ClearDir(d.dev), fakeudev.ClearDir(d.udev)))
+}
+
+func wrapNodeErr(err error) error {
+	if err != nil {
+		return fmt.Errorf("device node: %w", err)
+	}
+	return nil
+}
+
+// UseInputBridge publishes device nodes and udev entries through the
+// input-bridge sidecar listening on socket: the App runs in a user-namespaced
+// pod of its own, where a node in a shared volume would not open, and whose
+// root could write any directory it can map (pkg/inputbridge).
+func (a *Agent) UseInputBridge(socket string) {
+	a.bridge = &bridgeNodes{inputbridge.Client{Socket: socket}}
+}
+
+// bridgeNodes is the input-bridge client as deviceNodes.
+type bridgeNodes struct{ inputbridge.Client }
+
+func (b *bridgeNodes) Announce(props map[string]string) error { return wrapNodeErr(b.Uevent(props)) }
+
+func (a *Agent) nodes() deviceNodes {
+	if a.bridge != nil {
+		return a.bridge
+	}
+	return dirNodes{dev: a.inputDevPath, udev: a.udevDataPath}
 }
 
 // Run handles Wolf's events until ctx ends. Whenever the stream closes or a
@@ -67,6 +166,9 @@ func NewAgent(
 // events would no longer stop Wolf's session or clear the devices.
 func (a *Agent) Run(ctx context.Context) {
 	klog.Infof("Starting Agent")
+	// For the agent's whole life: Wolf destroys devices while its event
+	// stream is down too.
+	go a.pruneLoop(ctx)
 	delay := a.minResubscribeDelay
 	for {
 		// Timed from the request: a proxy may hold the response headers
@@ -126,6 +228,9 @@ func (a *Agent) catchUp(ctx context.Context) {
 			live = append(live, s)
 		}
 	}
+	// Wolf keeps the joined stream's joypads plugged into the game when it
+	// ends (WOLF_LOBBY_KEEPS_JOYPADS): their nodes stay, as on a pause event.
+	joined, _ := a.lobby.joinedStream()
 	for _, s := range paused {
 		// Wolf stops by ID, which would end a live stream sharing it too.
 		if slices.ContainsFunc(live, func(l wolfapi.Session) bool { return l.ClientID == s.ClientID }) {
@@ -140,7 +245,9 @@ func (a *Agent) catchUp(ctx context.Context) {
 			utilruntime.HandleError(err)
 			continue
 		}
-		a.clearDevices()
+		if s.ClientID != joined {
+			a.clearDevices()
+		}
 	}
 
 	if stream, key := a.lobby.joinedStream(); stream != "" && !slices.ContainsFunc(live, func(s wolfapi.Session) bool {
@@ -148,7 +255,6 @@ func (a *Agent) catchUp(ctx context.Context) {
 	}) {
 		klog.Infof("Session %s was stopped while the event stream was down", stream)
 		a.lobby.ended(stream)
-		a.clearDevices()
 	}
 
 	var missed []wolfapi.Session
@@ -209,12 +315,18 @@ func (a *Agent) handleEvents(ctx context.Context, ch <-chan *sse.Event) {
 					continue
 				}
 
+				// Wolf keeps a lobby stream's joypads plugged into the game
+				// for the next stream (WOLF_LOBBY_KEEPS_JOYPADS): their
+				// nodes stay, or the game would see them unplugged.
+				joined, _ := a.lobby.joinedStream()
 				a.lobby.ended(pauseEvent.SessionID)
 				if err := a.WolfClient.StopSession(ctx, pauseEvent.SessionID); err != nil {
 					utilruntime.HandleError(err)
 					continue
 				}
-				a.clearDevices()
+				if joined != pauseEvent.SessionID {
+					a.clearDevices()
+				}
 			// Wolf hotplugged a virtual input device. Play the role of
 			// fake-udev: publish its node and udev db entry. The app
 			// container hears of it from the node's udevd, whose
@@ -284,14 +396,17 @@ func logEvent(ev *sse.Event) {
 // a 0666 node would open whichever device the kernel gives its minor next,
 // possibly another session's keyboard. A resumed stream plugs anew.
 func (a *Agent) clearDevices() {
-	for _, dir := range []string{a.inputDevPath, a.udevDataPath} {
-		if err := fakeudev.ClearDir(dir); err != nil {
-			utilruntime.HandleError(fmt.Errorf("failed to clear %s: %w", dir, err))
-		}
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
+	a.published = nil
+	if err := a.nodes().Clear(); err != nil {
+		utilruntime.HandleError(fmt.Errorf("failed to clear devices: %w", err))
 	}
 }
 
 func (a *Agent) handleDevicePlug(ev wolfapi.PlugDeviceEvent) {
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
 	// Wolf reports MAJOR/MINOR as "0" when it cannot stat the device node
 	// in its own container; resolve the real numbers from sysfs so both
 	// the node and the hwdb filename are correct.
@@ -304,13 +419,14 @@ func (a *Agent) handleDevicePlug(ev wolfapi.PlugDeviceEvent) {
 		if !fakeudev.IsInputDeviceNode(udevEvent) {
 			continue
 		}
-		if err := fakeudev.CreateDeviceNode(a.inputDevPath, udevEvent); err != nil {
+		if err := a.nodes().Create(udevEvent); err != nil {
 			utilruntime.HandleError(fmt.Errorf("failed to create device node: %w", err))
 		} else {
 			klog.InfoS("Created device node", "devname", udevEvent["DEVNAME"], "session", ev.SessionID)
 		}
 	}
 
+	var hwdbFiles []string
 	for _, entry := range ev.UdevHwDbEntries {
 		filename := entry.Filename
 		// Recompute "cMAJOR:MINOR" filenames that were built from the
@@ -320,34 +436,176 @@ func (a *Agent) handleDevicePlug(ev wolfapi.PlugDeviceEvent) {
 				filename = "c" + maj + ":" + ev.UdevEvents[0]["MINOR"]
 			}
 		}
-		if err := fakeudev.WriteHwDbEntry(a.udevDataPath, filename, entry.Content); err != nil {
+		if err := a.nodes().WriteHwDB(filename, entry.Content); err != nil {
 			utilruntime.HandleError(fmt.Errorf("failed to write udev hwdb entry %q: %w", filename, err))
 		} else {
 			klog.InfoS("Wrote udev hwdb entry", "file", filename, "session", ev.SessionID)
+			hwdbFiles = append(hwdbFiles, filename)
+		}
+	}
+	a.announce(ev.UdevEvents, "add")
+	for _, udevEvent := range ev.UdevEvents {
+		if !fakeudev.IsInputDeviceNode(udevEvent) {
+			continue
+		}
+		// A device Wolf destroyed without an unplug may have left its record
+		// on this node: the node is this device's now, and pruning the old
+		// record would drop it.
+		maps.DeleteFunc(a.published, func(_ string, d publishedDevice) bool {
+			return d.node["DEVNAME"] == udevEvent["DEVNAME"] ||
+				d.node["MAJOR"]+":"+d.node["MINOR"] == udevEvent["MAJOR"]+":"+udevEvent["MINOR"]
+		})
+		if a.published == nil {
+			a.published = map[string]publishedDevice{}
+		}
+		a.published[udevEvent["DEVPATH"]] = publishedDevice{node: udevEvent, events: ev.UdevEvents, hwdbFile: hwdbFiles}
+	}
+}
+
+// pruneLoop runs pruneGoneDevices every pruneInterval until ctx ends.
+func (a *Agent) pruneLoop(ctx context.Context) {
+	if a.sysDevChar == "" {
+		return
+	}
+	t := time.NewTicker(a.pruneInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			a.pruneGoneDevices()
+		}
+	}
+}
+
+// pruneGoneDevices drops the published nodes whose device the kernel no
+// longer has under their numbers. Wolf destroys a device without an unplug
+// event in places the agent can't see, e.g. a joined stream that left the
+// lobby while the event stream was down and then ended (catchUp keeps a joined
+// stream's nodes, as Wolf keeps its joypads in the game). A 0666 node left
+// behind would open whichever device the kernel gives its minor next.
+func (a *Agent) pruneGoneDevices() {
+	if a.sysDevChar == "" {
+		return
+	}
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
+	var gone []publishedDevice
+	for devpath, d := range a.published {
+		target, err := os.Readlink(filepath.Join(a.sysDevChar, d.node["MAJOR"]+":"+d.node["MINOR"]))
+		if err == nil && strings.HasSuffix(target, devpath) {
+			continue
+		}
+		klog.InfoS("Dropping the node of a device that is gone", "devname", d.node["DEVNAME"], "devpath", devpath)
+		if err := a.nodes().Remove(d.node); err != nil {
+			utilruntime.HandleError(fmt.Errorf("failed to remove device node: %w", err))
+		}
+		delete(a.published, devpath)
+		gone = append(gone, d)
+	}
+	done := map[string]bool{}
+	for _, d := range gone {
+		a.dropEntries(d.events, d.hwdbFile, done)
+	}
+}
+
+// dropEntries removes a gone device's udev entries and announces its
+// removal, sparing whatever a published record holds: the kernel reuses
+// eventN (never inputN), so a new device may have taken one of the gone
+// device's nodes, and each of its records lists all the device's entries and
+// events. done holds what was already dropped, across calls.
+func (a *Agent) dropEntries(events []map[string]string, hwdbFiles []string, done map[string]bool) {
+	// DEVNAMEs and "cMAJOR:MINOR" entry names, which never collide.
+	held := map[string]bool{}
+	for _, d := range a.published {
+		held[d.node["DEVNAME"]] = true
+		held["c"+d.node["MAJOR"]+":"+d.node["MINOR"]] = true
+	}
+	for _, f := range hwdbFiles {
+		if held[f] || done[f] {
+			continue
+		}
+		done[f] = true
+		if err := a.nodes().RemoveHwDB(f); err != nil {
+			utilruntime.HandleError(fmt.Errorf("failed to remove udev hwdb entry %q: %w", f, err))
+		}
+	}
+	a.announce(slices.DeleteFunc(slices.Clone(events), func(e map[string]string) bool {
+		if held[e["DEVNAME"]] || done[e["DEVPATH"]] {
+			return true
+		}
+		done[e["DEVPATH"]] = true
+		return false
+	}), "remove")
+}
+
+// announce passes Wolf's udev events for one device on, in Wolf's order (the
+// parent input device, then its nodes), as action.
+func (a *Agent) announce(events []map[string]string, action string) {
+	for _, udevEvent := range events {
+		props := maps.Clone(udevEvent)
+		props["ACTION"] = action
+		if err := a.nodes().Announce(props); err != nil {
+			utilruntime.HandleError(fmt.Errorf("failed to announce udev event %q: %w", props["DEVPATH"], err))
 		}
 	}
 }
 
 func (a *Agent) handleDeviceUnplug(ev wolfapi.UnplugDeviceEvent) {
+	a.devicesMu.Lock()
+	defer a.devicesMu.Unlock()
+	// Wolf usually destroys the device before the agent hears of the unplug,
+	// so sysfs no longer has its numbers (Wolf sends MAJOR "0"): a published
+	// node takes them, and its udev entries, from what its plug recorded.
+	var hwdbFiles []string
+	recorded := false
 	for _, udevEvent := range ev.UdevEvents {
-		fakeudev.ResolveDevNumbers(udevEvent)
+		if d, ok := a.published[udevEvent["DEVPATH"]]; ok {
+			udevEvent["MAJOR"], udevEvent["MINOR"] = d.node["MAJOR"], d.node["MINOR"]
+			hwdbFiles = append(hwdbFiles, d.hwdbFile...)
+			recorded = true
+		} else if a.publishedOn(udevEvent["DEVNAME"]) {
+			// Its device is gone and a new one took the node (see dropEntries)
+			klog.InfoS("Keeping a device node a new device took over", "devname", udevEvent["DEVNAME"], "devpath", udevEvent["DEVPATH"])
+			continue
+		} else {
+			fakeudev.ResolveDevNumbers(udevEvent)
+		}
 		if !fakeudev.IsInputDeviceNode(udevEvent) {
 			continue
 		}
-		if err := fakeudev.RemoveDeviceNode(a.inputDevPath, udevEvent); err != nil {
+		if err := a.nodes().Remove(udevEvent); err != nil {
+			// Kept: pruneGoneDevices retries once the device is gone
 			utilruntime.HandleError(fmt.Errorf("failed to remove device node: %w", err))
+			continue
 		}
+		delete(a.published, udevEvent["DEVPATH"])
 	}
 
-	for _, entry := range ev.UdevHwDbEntries {
-		filename := entry.Filename
-		if filename == "c0:0" && len(ev.UdevEvents) > 0 {
-			if maj := ev.UdevEvents[0]["MAJOR"]; maj != "" && maj != "0" {
-				filename = "c" + maj + ":" + ev.UdevEvents[0]["MINOR"]
+	if !recorded {
+		for _, entry := range ev.UdevHwDbEntries {
+			filename := entry.Filename
+			if filename == "c0:0" && len(ev.UdevEvents) > 0 {
+				if maj := ev.UdevEvents[0]["MAJOR"]; maj != "" && maj != "0" {
+					filename = "c" + maj + ":" + ev.UdevEvents[0]["MINOR"]
+				}
 			}
-		}
-		if err := fakeudev.RemoveHwDbEntry(a.udevDataPath, filename); err != nil {
-			utilruntime.HandleError(fmt.Errorf("failed to remove udev hwdb entry %q: %w", filename, err))
+			hwdbFiles = append(hwdbFiles, filename)
 		}
 	}
+	a.dropEntries(ev.UdevEvents, hwdbFiles, map[string]bool{})
+}
+
+// publishedOn reports whether a published record holds the node devname.
+func (a *Agent) publishedOn(devname string) bool {
+	if devname == "" {
+		return false
+	}
+	for _, d := range a.published {
+		if d.node["DEVNAME"] == devname {
+			return true
+		}
+	}
+	return false
 }

@@ -47,7 +47,7 @@ func fixtureExec(t *testing.T, dir string) PodExecutor {
 	}
 	home, games := filepath.Join(dir, "home"), filepath.Join(dir, "games")
 	return func(ctx context.Context, _, pod, container string, command []string) (string, error) {
-		if pod != LibraryPodName || container != libraryContainer {
+		if !strings.HasPrefix(pod, LibraryPodName) || container != libraryContainer {
 			return "", errors.New("exec into the wrong container")
 		}
 		// The pod runs it as the desktop user; here, as whoever runs the test.
@@ -104,10 +104,12 @@ func TestCatalogueScanFixtures(t *testing.T) {
 		got[g.Store+"/"+g.ID] = g
 	}
 	want := map[string]string{
-		"steam/570":      "Dota 2",
-		"steam/1245620":  `ELDEN RING "Shadow" Edition`, // StateFlags 6: installed, update pending
-		"epic/Quail":     "Hades",
-		"gog/1207658924": "Unreal Tournament 2004",
+		"steam/570":              "Dota 2",
+		"steam/1245620":          `ELDEN RING "Shadow" Edition`, // StateFlags 6: installed, update pending
+		"epic/Quail":             "Hades",
+		"gog/1207658924":         "Unreal Tournament 2004",
+		"nexus/3f2a9c1e7b4d5a60": "Minecraft Dungeons", // not the incomplete one, nor the unusable ID
+		"battlenet/wow":          "World of Warcraft",  // not the client, nor unlaunchable or uninstalled products
 	}
 	if len(got) != len(want) {
 		t.Errorf("scanned %d games, want %d: %+v", len(got), len(want), games)
@@ -119,6 +121,12 @@ func TestCatalogueScanFixtures(t *testing.T) {
 	}
 	if art := got["epic/Quail"].ArtURL; len(art) == 0 || art[0] != "https://cdn1.epicgames.com/quail/hades-tall.jpg" {
 		t.Errorf("Hades art = %v, want the tall cover first", art)
+	}
+	if id := got["nexus/3f2a9c1e7b4d5a60"].StoreID; id != "9P8MK4NC0LJB" {
+		t.Errorf("Nexus game Store ID %q, want 9P8MK4NC0LJB", id)
+	}
+	if art := got["nexus/3f2a9c1e7b4d5a60"].ArtURL; len(art) != 2 || art[0] != "https://store-images.s-microsoft.com/image/apps.12345.dungeons-boxart" {
+		t.Errorf("Minecraft Dungeons art = %v, want the scheme-fixed box art, then the hero image", art)
 	}
 	if art := got["steam/570"].ArtURL; len(art) == 0 || !strings.HasSuffix(art[0], "/570/library_600x900.jpg") {
 		t.Errorf("Dota 2 art = %v, want the 600x900 library cover first", art)
@@ -145,6 +153,8 @@ func TestCatalogueScanCorruptStoreFails(t *testing.T) {
 		{"/config/.config/heroic/gog_store/installed.json", `{"installed": [`},
 		{"/games/steamapps/appmanifest_1.acf", `"AppState" { "appid" "1" `},
 		{"/games/steamapps/appmanifest_2.acf", `"AppState" { "appid" "abc" "name" "x" "StateFlags" "4" }`},
+		{"/config/.config/xodus-nexus/launcher-state.json", `{"games": [`},
+		{"/config/.config/xodus-nexus/launcher-state.json", `{"downloads": []}`},
 	} {
 		if _, err := parseInstalls(map[string][]byte{tc.name: []byte(tc.data)}); err == nil {
 			t.Errorf("%s: parsed %q without error", tc.name, tc.data)
@@ -216,6 +226,8 @@ func TestLaunchCommand(t *testing.T) {
 		{catalogueGame{Store: v1alpha1types.CatalogueStoreSteam, ID: "570"}, "steam -applaunch 570"},
 		{catalogueGame{Store: v1alpha1types.CatalogueStoreEpic, ID: "Quail"}, "heroic 'heroic://launch?appName=Quail&runner=legendary'"},
 		{catalogueGame{Store: v1alpha1types.CatalogueStoreGOG, ID: "1207658924"}, "heroic 'heroic://launch?appName=1207658924&runner=gog'"},
+		{catalogueGame{Store: v1alpha1types.CatalogueStoreNexus, ID: "3f2a9c1e7b4d5a60"}, "xodus-nexus --launch-game 3f2a9c1e7b4d5a60"},
+		{catalogueGame{Store: v1alpha1types.CatalogueStoreBattlenet, ID: "wow"}, "/opt/direwolf/launch-battlenet wow"},
 	} {
 		if got := launchCommand(&tc.game); got != tc.want {
 			t.Errorf("launchCommand(%+v) = %q, want %q", tc.game, got, tc.want)
@@ -229,6 +241,9 @@ func TestCheckArtURL(t *testing.T) {
 		"https://cdn1.epicgames.com/x.jpg":                                          true,
 		"https://images.gog-statics.com/x.jpg":                                      true,
 		"https://images.gog-statics.com:443/x.jpg":                                  true,
+		"https://store-images.s-microsoft.com/image/apps.1.boxart":                  true,
+		"https://images-eds-ssl.xboxlive.com/image?url=x":                           true,
+		"https://s-microsoft.com.evil.example/x.jpg":                                false,
 		"http://cdn.cloudflare.steamstatic.com/x.jpg":                               false,
 		"https://steamstatic.com.evil.example/x.jpg":                                false,
 		"https://evilsteamstatic.com/x.jpg":                                         false,
@@ -263,6 +278,11 @@ func TestFetchArt(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ok.png":
+			// Wikimedia answers Go's default User-Agent with 403.
+			if r.UserAgent() != artUserAgent {
+				http.Error(w, "no User-Agent", http.StatusForbidden)
+				return
+			}
 			_, _ = w.Write(pngData)
 		case "/big.png":
 			_, _ = w.Write(append(slices.Clone(pngData), make([]byte, catalogueMaxArtBytes)...))
@@ -341,6 +361,11 @@ type catalogueFixture struct {
 	dw        *dwfake.Clientset
 	catalogue *Catalogue
 	fetched   []string
+	// storeArt is what the Store catalog lists per product (none by
+	// default); storeArtErr fails every lookup; storeLookups records them.
+	storeArt     map[string][]string
+	storeArtErr  error
+	storeLookups []string
 }
 
 func newCatalogueFixture(t *testing.T, objs ...runtime.Object) *catalogueFixture {
@@ -348,6 +373,7 @@ func newCatalogueFixture(t *testing.T, objs ...runtime.Object) *catalogueFixture
 	f := &catalogueFixture{dw: dwfake.NewSimpleClientset(objs...)}
 	f.catalogue = NewCatalogue(f.dw.DirewolfV1alpha1().Apps(libraryTestNS), fixtureExec(t, "testdata/catalogue"), "/games",
 		CatalogueOptions{SteamBaseApp: "steam-base", HeroicBaseApp: "heroic-base"})
+	f.catalogue.Users = f.dw.DirewolfV1alpha1().Users(libraryTestNS)
 	f.catalogue.now = func() time.Time { return libraryTestNow }
 	pngData := testPNG(t)
 	f.catalogue.FetchArt = func(_ context.Context, u string) ([]byte, error) {
@@ -356,6 +382,10 @@ func newCatalogueFixture(t *testing.T, objs ...runtime.Object) *catalogueFixture
 			return nil, errors.New("404")
 		}
 		return pngData, nil
+	}
+	f.catalogue.StoreArt = func(_ context.Context, id string) ([]string, error) {
+		f.storeLookups = append(f.storeLookups, id)
+		return f.storeArt[id], f.storeArtErr
 	}
 	return f
 }
@@ -383,11 +413,17 @@ func TestCatalogueSync(t *testing.T) {
 		Name: "steam-999", Namespace: libraryTestNS, UID: "u999",
 		Labels: map[string]string{v1alpha1types.CatalogueLabel: v1alpha1types.CatalogueStoreSteam},
 	}}
+	steamBase := baseApp("steam-base", &v1alpha1types.AppGPU{Memory: &eightGi})
+	steamBase.Spec.RequireAppPod = true
 	f := newCatalogueFixture(t,
-		baseApp("steam-base", &v1alpha1types.AppGPU{Memory: &eightGi}),
+		steamBase,
 		baseApp("heroic-base", nil),
 		handMade, uninstalled)
 	f.scan(t)
+	// A copy is created with its base's requireAppPod (XERK-2362).
+	if !f.app(t, "steam-570").Spec.RequireAppPod {
+		t.Error("steam-570 created without the base App's requireAppPod")
+	}
 
 	apps, err := f.dw.DirewolfV1alpha1().Apps(libraryTestNS).List(context.Background(), metav1.ListOptions{})
 	if err != nil {
@@ -503,12 +539,12 @@ func TestLibraryScansCatalogue(t *testing.T) {
 	}
 
 	// A periodic scan is rate limited.
-	cf.catalogue.lastScan = libraryTestNow.Add(-time.Minute)
-	if cf.catalogue.ScanDue() {
+	cf.catalogue.lastScan[""] = libraryTestNow.Add(-time.Minute)
+	if cf.catalogue.ScanDue("") {
 		t.Error("scan due a minute after the last one")
 	}
-	cf.catalogue.lastScan = libraryTestNow.Add(-catalogueScanInterval)
-	if !cf.catalogue.ScanDue() {
+	cf.catalogue.lastScan[""] = libraryTestNow.Add(-catalogueScanInterval)
+	if !cf.catalogue.ScanDue("") {
 		t.Error("scan not due after catalogueScanInterval")
 	}
 }
@@ -562,6 +598,8 @@ func TestSessionPodGPUFromAppSpec(t *testing.T) {
 		switch {
 		case tc.wantCapacity == "" && req.Capacity != nil:
 			t.Errorf("%s: whole card wanted, claim requests %+v", tc.gpu, req.Capacity)
+		case tc.wantCapacity != "" && req.Capacity == nil:
+			t.Errorf("%s: claim requests the whole card, want %s of memory", tc.gpu, tc.wantCapacity)
 		case tc.wantCapacity != "":
 			got := req.Capacity.Requests[gpuClaimMemoryCapacity]
 			if got.Cmp(resource.MustParse(tc.wantCapacity)) != 0 {
@@ -1077,5 +1115,331 @@ func TestAppGPUMemoryMustBePositive(t *testing.T) {
 	app := &v1alpha1types.App{Spec: v1alpha1types.AppSpec{GPU: &v1alpha1types.AppGPU{Memory: &neg}}}
 	if err := addAppGPUClaim(&corev1.PodSpec{}, app, &v1alpha1types.Session{}); err == nil {
 		t.Error("negative gpu.memory accepted")
+	}
+}
+
+// A claim name both the operator and the App or User add (a template
+// container already claiming direwolf-gpu, a User's wolf policy claiming it
+// too) must still be referenced once per container: the API server rejects
+// a duplicate.
+func TestOverlappingGPUClaimsReferencedOnce(t *testing.T) {
+	sc, _, sess, _ := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/firefox.yaml")
+	// The informers' copies: buildPod reads them back below.
+	app, err := sc.AppInformer.Namespaced(sess.Namespace).Get(sess.Spec.GameReference.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := sc.UserInformer.Namespaced(sess.Namespace).Get(sess.Spec.UserReference.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range app.Spec.Template.Spec.Containers {
+		ctr := &app.Spec.Template.Spec.Containers[i]
+		ctr.Resources.Claims = append(ctr.Resources.Claims, corev1.ResourceClaim{Name: appGPUClaim})
+	}
+	user.Spec.SidecarPolicies = &v1alpha1types.SidecarPolicies{Wolf: &v1alpha1types.SidecarPolicy{
+		Resources: &corev1.ResourceRequirements{Claims: []corev1.ResourceClaim{{Name: appGPUClaim}}},
+	}}
+	pod, err := sc.buildPod(sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ctr := range pod.Spec.Containers {
+		want := 0
+		if ctr.Name == "app" || ctr.Name == "wolf" {
+			want = 1
+		}
+		if got := gpuClaimRefs(ctr.Resources.Claims); got != want {
+			t.Errorf("container %s claims GPU %d times, want %d", ctr.Name, got, want)
+		}
+	}
+}
+
+// Nexus writes its state atomically and always with a games list, so an empty
+// list is no games installed, not a torn read.
+func TestParseNexusEmptyGamesList(t *testing.T) {
+	games, err := parseNexus(map[string][]byte{"/config/.config/xodus-nexus/launcher-state.json": []byte(`{"games": []}`)})
+	if err != nil || len(games) != 0 {
+		t.Errorf("parseNexus(empty list) = %v, %v; want no games, no error", games, err)
+	}
+}
+
+// With a Nexus base App, a ready Nexus game becomes a Moonlight App that
+// launches through `xodus-nexus --launch-game`, with its Store box art.
+func TestCatalogueSyncNexusGame(t *testing.T) {
+	f := newCatalogueFixture(t, baseApp("steam-base", nil), baseApp("heroic-base", nil), baseApp("nexus-base", nil))
+	f.catalogue.NexusBaseApp = "nexus-base"
+	f.scan(t)
+
+	name := catalogueAppName(v1alpha1types.CatalogueStoreNexus, "3f2a9c1e7b4d5a60")
+	app := f.app(t, name)
+	if app.Labels[v1alpha1types.CatalogueLabel] != v1alpha1types.CatalogueStoreNexus || app.Spec.Title != "Minecraft Dungeons" || app.Spec.Hidden {
+		t.Errorf("%s labels %v title %q hidden %v", name, app.Labels, app.Spec.Title, app.Spec.Hidden)
+	}
+	env := app.Spec.Template.Spec.Containers[0].Env
+	if got := env[len(env)-1]; got.Name != LaunchCommandEnv || got.Value != "xodus-nexus --launch-game 3f2a9c1e7b4d5a60" {
+		t.Errorf("%s launch env = %+v", name, got)
+	}
+	if len(app.Spec.AppAssetWebP) == 0 || bytes.Equal(app.Spec.AppAssetWebP, []byte("base-art")) {
+		t.Errorf("%s has no cover of its own", name)
+	}
+	if !slices.Contains(f.fetched, "https://store-images.s-microsoft.com/image/apps.12345.dungeons-boxart") {
+		t.Errorf("Store box art not fetched; fetched %v", f.fetched)
+	}
+}
+
+// parseNexus returns games in ID order, so a scan's App writes are stable.
+func TestParseNexusSortsByID(t *testing.T) {
+	games, err := parseNexus(map[string][]byte{"/config/.config/xodus-nexus/launcher-state.json": []byte(
+		`{"games": [{"id": "ffffffffffffffff", "title": "B", "installState": "ready"},
+		            {"id": "0000000000000000", "title": "A", "installState": "ready"}]}`)})
+	if err != nil || len(games) != 2 || games[0].ID != "0000000000000000" {
+		t.Errorf("parseNexus = %+v, %v; want both games, lowest ID first", games, err)
+	}
+}
+
+// Nexus inlines each game's logo in its state (coverDataUrl, pretty-printed by
+// JSON.stringify). A state far over the store cap because of them still scans,
+// and an over-cap state without them still fails it.
+func TestCatalogueScanStripsNexusInlineCovers(t *testing.T) {
+	const stateRel = "home/.config/xodus-nexus/launcher-state.json"
+	logo := `"data:image/png;base64,` + strings.Repeat("A", catalogueMaxStoreBytes/2) + `"`
+	state := `{
+  "games": [
+    {
+      "id": "3f2a9c1e7b4d5a60",
+      "title": "Minecraft Dungeons",
+      "coverDataUrl": ` + logo + `,
+      "installState": "ready"
+    },
+    {
+      "id": "0b1c2d3e4f5a6b7c",
+      "title": "Forza",
+      "coverDataUrl": ` + logo + `,
+      "installState": "ready"
+    }
+  ]
+}`
+	dir := t.TempDir()
+	writeFixture(t, dir, map[string]string{"games/.keep": "", stateRel: state})
+	games := scanFixture(t, dir)
+	if len(games) != 2 || games[0].ID != "0b1c2d3e4f5a6b7c" || games[1].Title != "Minecraft Dungeons" {
+		t.Errorf("games = %+v, want both Nexus games", games)
+	}
+
+	dir = t.TempDir()
+	padded := `{"games": [], "title": "` + strings.Repeat("A", catalogueMaxStoreBytes) + `"}`
+	writeFixture(t, dir, map[string]string{"games/.keep": "", stateRel: padded})
+	// The error names the state, not the deleted temp copy.
+	if err := scanFixtureErr(t, dir); err == nil || !strings.Contains(err.Error(), filepath.Join(dir, stateRel)+" is ") {
+		t.Errorf("over-cap Nexus state without inline covers: scan err = %v, want one naming the state", err)
+	}
+	// GNU sed under the image's UTF-8 locale took ~20s on 40 covers at the
+	// cap (the scan has 25); the fixture here is too small to show it.
+	if script := catalogueScanCommand("/games")[6]; !strings.Contains(script, "LC_ALL=C sed") {
+		t.Error("the cover filter's sed does not run under LC_ALL=C")
+	}
+}
+
+// A directory or FIFO planted at a store path fails the scan: read as no
+// games, it would delete that store's Apps.
+func TestCatalogueScanStoreNotRegularFileFails(t *testing.T) {
+	const stateRel = "home/.config/xodus-nexus/launcher-state.json"
+	for name, plant := range map[string]func(string) error{
+		"directory": func(p string) error { return os.Mkdir(p, 0o755) },
+		"fifo":      mkfifo,
+	} {
+		dir := t.TempDir()
+		writeFixture(t, dir, map[string]string{"games/.keep": "", "home/.config/xodus-nexus/.keep": ""})
+		if err := plant(filepath.Join(dir, stateRel)); errors.Is(err, errors.ErrUnsupported) {
+			t.Logf("%s: not supported here, skipped: %v", name, err)
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := scanFixtureErr(t, dir); err == nil {
+			t.Errorf("%s at the Nexus state path: scan succeeded", name)
+		}
+	}
+}
+
+const dungeonsPoster = "https://store-images.s-microsoft.com/image/apps.2957.dungeons-poster?w=600&h=900"
+
+// A Nexus game's Moonlight art is its Store catalog poster (portrait) when
+// there is one, ahead of Nexus's square cover; the lookup is cached.
+func TestCatalogueNexusUsesStorePoster(t *testing.T) {
+	f := newCatalogueFixture(t, baseApp("steam-base", nil), baseApp("heroic-base", nil), baseApp("nexus-base", nil))
+	f.catalogue.NexusBaseApp = "nexus-base"
+	f.storeArt = map[string][]string{"9P8MK4NC0LJB": {dungeonsPoster}}
+	f.scan(t)
+	name := catalogueAppName(v1alpha1types.CatalogueStoreNexus, "3f2a9c1e7b4d5a60")
+	if from := f.app(t, name).Annotations[catalogueArtAnnotation]; from != dungeonsPoster {
+		t.Errorf("art from %q, want the Store poster", from)
+	}
+	if slices.Contains(f.fetched, "https://store-images.s-microsoft.com/image/apps.12345.dungeons-boxart") {
+		t.Errorf("square cover fetched although the poster worked: %v", f.fetched)
+	}
+	f.scan(t)
+	if !slices.Equal(f.storeLookups, []string{"9P8MK4NC0LJB"}) {
+		t.Errorf("Store lookups %v, want one (cached)", f.storeLookups)
+	}
+}
+
+// An App whose art came from Nexus's square cover gets the poster on the next
+// scan once the Store lists one; a failed lookup keeps the cover.
+func TestCatalogueNexusUpgradesToStorePoster(t *testing.T) {
+	f := newCatalogueFixture(t, baseApp("steam-base", nil), baseApp("heroic-base", nil), baseApp("nexus-base", nil))
+	f.catalogue.NexusBaseApp = "nexus-base"
+	f.storeArtErr = errors.New("catalog down")
+	f.scan(t)
+	name := catalogueAppName(v1alpha1types.CatalogueStoreNexus, "3f2a9c1e7b4d5a60")
+	cover := "https://store-images.s-microsoft.com/image/apps.12345.dungeons-boxart"
+	if from := f.app(t, name).Annotations[catalogueArtAnnotation]; from != cover {
+		t.Fatalf("art from %q, want Nexus's cover when the catalog fails", from)
+	}
+
+	// A failed lookup is retried after catalogueArtRetry, not every scan.
+	f.storeArtErr = nil
+	f.storeArt = map[string][]string{"9P8MK4NC0LJB": {dungeonsPoster}}
+	f.scan(t)
+	if len(f.storeLookups) != 1 {
+		t.Errorf("Store lookups %v, want the failure cached", f.storeLookups)
+	}
+	f.catalogue.now = func() time.Time { return libraryTestNow.Add(catalogueArtRetry) }
+	f.scan(t)
+	if from := f.app(t, name).Annotations[catalogueArtAnnotation]; from != dungeonsPoster {
+		t.Errorf("art from %q, want the poster once the catalog answers", from)
+	}
+}
+
+// parseStoreArt takes only this product's Poster then BrandedKeyArt, from
+// allowed hosts, without a query of their own, with the Poster scaled.
+func TestParseStoreArt(t *testing.T) {
+	reply := `{"Products": [
+	  {"ProductId": "OTHERPRODUCT", "LocalizedProperties": [{"Images": [
+	    {"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/other"}]}]},
+	  {"ProductId": "9P8MK4NC0LJB", "LocalizedProperties": [{"Images": [
+	    {"ImagePurpose": "BoxArt", "Uri": "//store-images.s-microsoft.com/image/box"},
+	    {"ImagePurpose": "BrandedKeyArt", "Uri": "//store-images.s-microsoft.com/image/key"},
+	    {"ImagePurpose": "Poster", "Uri": "//evil.example/image/poster"},
+	    {"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/q?x=1"},
+	    {"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/poster"},
+	    {"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/frag#f"},
+	    {"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/empty?"},
+	    {"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/a b"},
+	    {"ImagePurpose": "Poster", "Uri": "http://store-images.s-microsoft.com/image/plain"}]}]}]}`
+	got, err := parseStoreArt([]byte(reply), "9P8MK4NC0LJB")
+	want := []string{
+		"https://store-images.s-microsoft.com/image/poster?w=600&h=900",
+		"https://store-images.s-microsoft.com/image/key",
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("parseStoreArt = %q, %v; want %q", got, err, want)
+	}
+	if _, err := parseStoreArt([]byte("not json"), "9P8MK4NC0LJB"); err == nil {
+		t.Error("parseStoreArt accepted a corrupt reply")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// storeArt asks only the fixed catalog URL, for a valid product ID, and
+// refuses an error status or an oversized reply.
+func TestStoreArtRequestAndLimits(t *testing.T) {
+	var asked []string
+	body, status := `{"Products": []}`, http.StatusOK
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		asked = append(asked, r.URL.String())
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	ctx := context.Background()
+	if urls, err := storeArt(ctx, client, "9P8MK4NC0LJB"); err != nil || len(urls) != 0 {
+		t.Errorf("storeArt = %v, %v", urls, err)
+	}
+	if want := fmt.Sprintf(storeCatalogURL, "9P8MK4NC0LJB"); !slices.Equal(asked, []string{want}) {
+		t.Errorf("asked %v, want %s", asked, want)
+	}
+	if _, err := storeArt(ctx, client, "9P8MK4NC0LJB&x=1"); err == nil || len(asked) != 1 {
+		t.Errorf("an invalid product ID was looked up (%v): %v", err, asked)
+	}
+	status = http.StatusNotFound
+	if _, err := storeArt(ctx, client, "9P8MK4NC0LJB"); err == nil {
+		t.Error("storeArt accepted a 404")
+	}
+	status, body = http.StatusOK, strings.Repeat(" ", storeCatalogMaxBytes+1)
+	if _, err := storeArt(ctx, client, "9P8MK4NC0LJB"); err == nil {
+		t.Error("storeArt accepted an oversized reply")
+	}
+}
+
+// Once the cache expires, a failed lookup keeps the poster rather than
+// putting the square cover back until the next lookup.
+func TestCatalogueNexusKeepsPosterWhenLookupFails(t *testing.T) {
+	f := newCatalogueFixture(t, baseApp("steam-base", nil), baseApp("heroic-base", nil), baseApp("nexus-base", nil))
+	f.catalogue.NexusBaseApp = "nexus-base"
+	f.storeArt = map[string][]string{"9P8MK4NC0LJB": {dungeonsPoster}}
+	f.scan(t)
+	f.storeArtErr = errors.New("catalog down")
+	f.catalogue.now = func() time.Time { return libraryTestNow.Add(storeCatalogTTL) }
+	f.scan(t)
+	name := catalogueAppName(v1alpha1types.CatalogueStoreNexus, "3f2a9c1e7b4d5a60")
+	if from := f.app(t, name).Annotations[catalogueArtAnnotation]; from != dungeonsPoster || len(f.storeLookups) != 2 {
+		t.Errorf("art from %q after a failed lookup (lookups %v), want the poster kept", from, f.storeLookups)
+	}
+}
+
+// A lookup cut off by the art budget is not cached as a failure.
+func TestStoreArtURLsBudgetCutNotCached(t *testing.T) {
+	f := newCatalogueFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	f.catalogue.StoreArt = func(context.Context, string) ([]string, error) {
+		cancel()
+		return nil, context.Canceled
+	}
+	f.catalogue.storeArtURLs(ctx, "9P8MK4NC0LJB")
+	if _, cached := f.catalogue.storeArt["9P8MK4NC0LJB"]; cached {
+		t.Error("a budget-cut lookup was cached")
+	}
+}
+
+// Only a Store product ID goes into the catalog lookup.
+func TestParseNexusValidatesStoreID(t *testing.T) {
+	games, err := parseNexus(map[string][]byte{"/config/.config/xodus-nexus/launcher-state.json": []byte(
+		`{"games": [{"id": "0000000000000000", "title": "A", "installState": "ready", "storeId": "9p8mk4nc0ljb&x=1"}]}`)})
+	if err != nil || len(games) != 1 || games[0].StoreID != "" {
+		t.Errorf("parseNexus = %+v, %v; want the game without its Store ID", games, err)
+	}
+}
+
+// A URI listed twice counts once, and at most storeArtMaxURLs are kept, best
+// first.
+func TestParseStoreArtDedupesAndCaps(t *testing.T) {
+	img := func(n int) string {
+		return fmt.Sprintf(`{"ImagePurpose": "Poster", "Uri": "//store-images.s-microsoft.com/image/p%d"}`, n)
+	}
+	reply := `{"Products": [{"ProductId": "9P8MK4NC0LJB", "LocalizedProperties": [{"Images": [` +
+		img(1) + "," + img(1) + "," + img(2) + "," + img(3) + "," + img(4) + "," + img(5) + `]}]}]}`
+	got, err := parseStoreArt([]byte(reply), "9P8MK4NC0LJB")
+	var want []string
+	for n := 1; n <= storeArtMaxURLs; n++ {
+		want = append(want, fmt.Sprintf("https://store-images.s-microsoft.com/image/p%d?w=600&h=900", n))
+	}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("parseStoreArt = %q, %v; want %q", got, err, want)
+	}
+}
+
+// A successful lookup is reused for storeCatalogTTL, longer than a failure's
+// catalogueArtRetry.
+func TestStoreArtURLsCachesSuccessForTTL(t *testing.T) {
+	f := newCatalogueFixture(t)
+	f.storeArt = map[string][]string{"9P8MK4NC0LJB": {dungeonsPoster}}
+	f.catalogue.storeArtURLs(context.Background(), "9P8MK4NC0LJB")
+	f.catalogue.now = func() time.Time { return libraryTestNow.Add(storeCatalogTTL - time.Minute) }
+	f.catalogue.storeArtURLs(context.Background(), "9P8MK4NC0LJB")
+	if len(f.storeLookups) != 1 {
+		t.Errorf("lookups %v within storeCatalogTTL, want 1", f.storeLookups)
 	}
 }

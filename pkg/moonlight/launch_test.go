@@ -39,6 +39,8 @@ type launchFixture struct {
 	appID string
 	// mode is the launch mode; empty sends none, so the proxy's default applies.
 	mode string
+	// extraQuery is appended to the launch's query string, e.g. "&corever=1".
+	extraQuery string
 }
 
 // newLaunchFixture builds a RESTServer over a fake clientset seeded with one
@@ -125,6 +127,7 @@ func (f *launchFixture) launch(t *testing.T, user string) (int, Response) {
 	if f.mode != "" {
 		target += "&mode=" + url.QueryEscape(f.mode)
 	}
+	target += f.extraQuery
 	req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, http.NoBody)
 	if f.remoteAddr != "" {
 		req.RemoteAddr = f.remoteAddr
@@ -326,6 +329,36 @@ func TestLaunchAcceptsModeBounds(t *testing.T) {
 	}
 }
 
+// A client that sends corever>=1 can speak Sunshine's encrypted RTSP; the
+// Session asks Wolf for it (XERK-2118). Anything else stays plaintext.
+func TestLaunchRecordsEncryptedRTSPSupport(t *testing.T) {
+	for query, want := range map[string]bool{
+		"":                     false,
+		"&corever=1":           true,
+		"&corever=2":           true,
+		"&corever=0":           false,
+		"&corever=":            false,
+		"&corever=yes":         false,
+		"&corever=+1":          false, // as Wolf parses it
+		"&corever=1abc":        false,
+		"&corever=99999999999": true,
+	} {
+		f := newLaunchFixture(t, &RESTServerOptions{})
+		f.extraQuery = query
+
+		if code, resp := f.launch(t, "alice"); code != http.StatusOK || resp.StatusCode != http.StatusOK {
+			t.Fatalf("query %q: HTTP %d / %d %q, want success", query, code, resp.StatusCode, resp.StatusMessage)
+		}
+		sessions, err := f.client.DirewolfV1alpha1().Sessions(testNamespace).List(context.Background(), metav1.ListOptions{})
+		if err != nil || len(sessions.Items) != 1 {
+			t.Fatalf("query %q: sessions = %v, %v; want one", query, sessions, err)
+		}
+		if got := sessions.Items[0].Spec.Config.EncryptedRTSP; got != want {
+			t.Errorf("query %q: encryptedRTSP = %v, want %v", query, got, want)
+		}
+	}
+}
+
 func TestLaunchLimitAboveOne(t *testing.T) {
 	f := newLaunchFixture(t, &RESTServerOptions{MaxConcurrentSessions: 2}, sessionFor("alice"))
 
@@ -348,7 +381,7 @@ func TestLaunchBusyCheck(t *testing.T) {
 	const reason = "The Library is running"
 	f := newLaunchFixture(t, &RESTServerOptions{
 		MaxConcurrentSessions: -1,
-		BusyCheck: func(context.Context) (string, error) {
+		BusyCheck: func(context.Context, *v1alpha1types.User) (string, error) {
 			return reason, nil
 		},
 	})
@@ -363,7 +396,7 @@ func TestLaunchBusyCheck(t *testing.T) {
 
 func TestLaunchBusyCheckError(t *testing.T) {
 	f := newLaunchFixture(t, &RESTServerOptions{
-		BusyCheck: func(context.Context) (string, error) {
+		BusyCheck: func(context.Context, *v1alpha1types.User) (string, error) {
 			return "", errors.New("boom")
 		},
 	})
@@ -470,7 +503,7 @@ func TestLaunchFailureCleanupQueuesForBusySlot(t *testing.T) {
 	var calls atomic.Int32
 	f := newLaunchFixture(t, &RESTServerOptions{
 		LaunchTimeout: 400 * time.Millisecond,
-		BusyCheck: func(context.Context) (string, error) {
+		BusyCheck: func(context.Context, *v1alpha1types.User) (string, error) {
 			// Calls 1-2 are alice's (before and after her Create); call 3
 			// is carol's: she holds the slot while alice fails.
 			if calls.Add(1) == 3 {
@@ -524,7 +557,7 @@ func TestLaunchQueuedBeforeFailureStillDrainsCleanup(t *testing.T) {
 	var calls atomic.Int32
 	f := newLaunchFixture(t, &RESTServerOptions{
 		LaunchTimeout: time.Second,
-		BusyCheck: func(context.Context) (string, error) {
+		BusyCheck: func(context.Context, *v1alpha1types.User) (string, error) {
 			// Calls 1-2 are alice's (before and after her Create); call 3
 			// is carol's: she holds the slot while alice fails.
 			if calls.Add(1) == 3 {
@@ -626,9 +659,11 @@ func TestLaunchCountsUsersNotSessions(t *testing.T) {
 
 func TestLaunchWaiterHonoursCancellation(t *testing.T) {
 	release := make(chan struct{})
-	entered := make(chan struct{})
+	// Buffered: alice's check can run before the test waits on it, and an
+	// unbuffered send then took the default branch, so the test waited forever.
+	entered := make(chan struct{}, 1)
 	f := newLaunchFixture(t, &RESTServerOptions{
-		BusyCheck: func(context.Context) (string, error) {
+		BusyCheck: func(context.Context, *v1alpha1types.User) (string, error) {
 			select {
 			case entered <- struct{}{}:
 				<-release
@@ -673,7 +708,7 @@ func TestLaunchSlotWorkIsBounded(t *testing.T) {
 	var deadline time.Time
 	var hasDeadline bool
 	f := newLaunchFixture(t, &RESTServerOptions{
-		BusyCheck: func(ctx context.Context) (string, error) {
+		BusyCheck: func(ctx context.Context, _ *v1alpha1types.User) (string, error) {
 			deadline, hasDeadline = ctx.Deadline()
 			return "", nil
 		},
@@ -691,7 +726,7 @@ func TestLaunchDeadlineCoversWholeLaunch(t *testing.T) {
 	var deadline time.Time
 	f := newLaunchFixture(t, &RESTServerOptions{
 		LaunchTimeout: 2 * time.Second,
-		BusyCheck: func(ctx context.Context) (string, error) {
+		BusyCheck: func(ctx context.Context, _ *v1alpha1types.User) (string, error) {
 			deadline, _ = ctx.Deadline()
 			return "", nil
 		},
@@ -768,7 +803,7 @@ func TestLaunchReadinessWaitSharesLaunchDeadline(t *testing.T) {
 	var slept atomic.Bool
 	f := newLaunchFixture(t, &RESTServerOptions{
 		LaunchTimeout: time.Second,
-		BusyCheck: func(context.Context) (string, error) {
+		BusyCheck: func(context.Context, *v1alpha1types.User) (string, error) {
 			// Only the pre-create check is slow.
 			if !slept.Swap(true) {
 				time.Sleep(700 * time.Millisecond)
@@ -1033,7 +1068,7 @@ func TestCancelToleratesSessionAlreadyDeleted(t *testing.T) {
 		}
 		return true, nil, k8serrors.NewNotFound(v1alpha1types.Resource("sessions"), gone.Name)
 	})
-	if err := f.server.stopSessionsForUser(t.Context(), &v1alpha1types.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}}, false); err != nil {
+	if err := f.server.stopSessionsForUser(t.Context(), &v1alpha1types.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}}, false, false); err != nil {
 		t.Fatalf("stopSessionsForUser = %v, want the NotFound tolerated", err)
 	}
 	if _, err := f.client.DirewolfV1alpha1().Sessions(testNamespace).Get(t.Context(), other.Name, metav1.GetOptions{}); !k8serrors.IsNotFound(err) {
@@ -1055,8 +1090,53 @@ func TestStopSessionsWaitHonoursContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	err := f.server.stopSessionsForUser(ctx, &v1alpha1types.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}}, true)
+	err := f.server.stopSessionsForUser(ctx, &v1alpha1types.User{ObjectMeta: metav1.ObjectMeta{Name: "alice"}}, true, false)
 	if elapsed := time.Since(start); err == nil || elapsed > 2*time.Second {
 		t.Errorf("stopSessionsForUser = %v after %s, want an error once the context ends", err, elapsed)
+	}
+}
+
+// Moonlight's quit stops only Moonlight Sessions (XERK-2668): a native VR
+// Session is the headset's, which Moonlight never shows, so /cancel neither
+// deletes it nor waits for its pod. A new /launch still replaces it: both
+// would run Steam in one home.
+func TestCancelLeavesVRSession(t *testing.T) {
+	vr := sessionFor("alice")
+	vr.Name = "alice-vr"
+	vr.Spec = v1alpha1types.SessionSpec{Mode: v1alpha1types.SessionModeVR, UserReference: vr.Spec.UserReference, GameReference: vr.Spec.GameReference}
+	f := newLaunchFixture(t, &RESTServerOptions{}, sessionFor("alice"), vr)
+	pods := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	if err := pods.Add(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: "alice-vr", Namespace: testNamespace,
+		Labels: map[string]string{"direwolf/user": "alice", v1alpha1types.SessionModeLabel: v1alpha1types.SessionModeVR},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	f.server.PodLister = generic.NewLister[*corev1.Pod](pods).Namespaced(testNamespace)
+	user := &v1alpha1types.User{ObjectMeta: metav1.ObjectMeta{Name: "alice", Namespace: testNamespace}}
+	info := httptest.NewRecorder()
+	f.server.serverInfoHandler(info, httptest.NewRequestWithContext(context.WithValue(t.Context(), userContextKey{}, user), http.MethodGet, "/serverinfo", http.NoBody))
+	if body := info.Body.String(); !strings.Contains(body, "SUNSHINE_SERVER_FREE") {
+		t.Errorf("serverinfo with only a VR pod = %s, want the server free", body)
+	}
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	f.server.cancelHandler(rec, httptest.NewRequestWithContext(context.WithValue(t.Context(), userContextKey{}, user), http.MethodGet, "/cancel", http.NoBody))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "<cancel>1</cancel>") || time.Since(start) > 5*time.Second {
+		t.Fatalf("cancel = %d %s after %s, want 200 at once", rec.Code, rec.Body, time.Since(start))
+	}
+	if n := f.sessionCount(t); n != 1 {
+		t.Fatalf("%d sessions left, want the VR one", n)
+	}
+	if _, err := f.client.DirewolfV1alpha1().Sessions(testNamespace).Get(t.Context(), vr.Name, metav1.GetOptions{}); err != nil {
+		t.Errorf("VR Session: %v", err)
+	}
+
+	if code, resp := f.launch(t, "alice"); code != http.StatusOK || resp.StatusCode != http.StatusOK {
+		t.Fatalf("launch = %d / %d %q", code, resp.StatusCode, resp.StatusMessage)
+	}
+	if _, err := f.client.DirewolfV1alpha1().Sessions(testNamespace).Get(t.Context(), vr.Name, metav1.GetOptions{}); err == nil {
+		t.Error("a Moonlight launch kept the user's VR Session")
 	}
 }

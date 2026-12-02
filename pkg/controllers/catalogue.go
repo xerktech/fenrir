@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/webp"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -66,6 +68,9 @@ const (
 	// shell command line that starts the game. The base App's container runs
 	// it once the session is up (e.g. `exec sh -c "$DIREWOLF_LAUNCH_COMMAND"`).
 	LaunchCommandEnv = "DIREWOLF_LAUNCH_COMMAND"
+	// battlenetProductEnv names a Battle.net catalogue App's game for the
+	// battlenet image's launch-battlenet, which never runs a shell line.
+	battlenetProductEnv = "BATTLENET_PRODUCT"
 
 	// A Library that reports more games than this is not believed: every one
 	// becomes an App CR.
@@ -79,6 +84,13 @@ const (
 	// Biggest cover accepted, per side: moonlight-proxy decodes it in full
 	// on every /appasset request.
 	catalogueMaxArtSide = 4096
+	// logoCoverWidth and logoCoverHeight bound a cover withLogo draws: the
+	// box art size moonlight-proxy serves.
+	logoCoverWidth  = 600
+	logoCoverHeight = 800
+	// logoCoverMaxPixels caps each image withLogo decodes: 32 MiB decoded at
+	// 16 bits per channel. Forever's art is 960x1880, its logo 882x718.
+	logoCoverMaxPixels = 2048 * 2048
 
 	// Size caps on what the Library (user-writable) may hand the operator,
 	// whose memory limit is 256Mi: an appmanifest is ~1KiB, Heroic's library
@@ -90,6 +102,11 @@ const (
 	// none: it runs while the Library holds the Steam lock.
 	catalogueArtBudget  = 20 * time.Second
 	catalogueArtTimeout = 10 * time.Second
+	// A Nexus game's Store catalog entry (its image list) is looked up again
+	// this much later; the reply is capped at storeCatalogMaxBytes.
+	storeCatalogTTL      = 24 * time.Hour
+	storeCatalogMaxBytes = 4 << 20
+	storeArtMaxURLs      = 4
 	// catalogueScanTimeout ends the scan script in the pod (coreutils
 	// timeout), inside libraryExecTimeout.
 	catalogueScanTimeout = "25"
@@ -104,6 +121,73 @@ const (
 	heroicLegendaryLibrary   = libraryHome + "/.config/heroic/store_cache/legendary_library.json"
 	heroicGOGLibrary         = libraryHome + "/.config/heroic/store_cache/gog_library.json"
 )
+
+// nexusState is Xodus Nexus's launcher state (installed games, downloads,
+// settings), written atomically (temp file + rename). The directory is
+// Electron's userData, named after the packaged app.asar's package.json
+// "name" (xodus-nexus): it has no productName, so not "Xodus Nexus".
+const nexusState = libraryHome + "/.config/xodus-nexus/launcher-state.json"
+
+// nexusGameID is what a Nexus game ID must look like to be launched: it goes
+// into a shell line. Nexus itself accepts exactly this for --launch-game
+// (game-shortcuts.ts validId).
+var nexusGameID = regexp.MustCompile(`^[a-f0-9]{16}$`)
+
+// battlenetProductDB is the Battle.net Agent's record of installed products
+// (protobuf), in the prefix the Library's battlenet wrapper runs the client in.
+const battlenetProductDB = libraryHome + "/.local/share/battlenet/pfx/drive_c/ProgramData/Battle.net/Agent/product.db"
+
+// battlenetProduct is a Blizzard game the catalogue makes an App for.
+type battlenetProduct struct {
+	title string
+	art   []string // fixed URLs on artHosts, best first: never from the Library's files
+	// logo, if set, is a fixed URL on artHosts of the game's logo, drawn over
+	// the top of its art: for a game whose only portrait art is textless.
+	logo string
+}
+
+// battlenetProducts are the games catalogued, by their uid in product.db.
+// Only the uids launch-battlenet accepts (its case list, held equal by
+// TestBattlenetProductsLaunchable): any other would be an App that only
+// ends its session. The uid goes into a shell line and BATTLENET_PRODUCT.
+var battlenetProducts = map[string]battlenetProduct{
+	// Blizzard's Midnight box art, which carries the game's logo (Wikipedia's
+	// copy: Blizzard's sites only publish it landscape or without the logo),
+	// then Blizzard's textless 12.0 key art if that copy moves.
+	"wow": {"World of Warcraft", []string{
+		"https://upload.wikimedia.org/wikipedia/en/e/e1/World_of_Warcraft_Midnight_cover_art.jpg",
+		"https://blz-contentstack-images.akamaized.net/v3/assets/blta8f9a8e092360c6c/blt32d88afeaf869b25/68a34c30a317901872445d82/WoW_12.0_600x800.png",
+	}, ""},
+	// WoW Forever installs as its own product (_forever_). Its tile must not
+	// reuse retail's cover, or Moonlight shows two identical WoW tiles.
+	// Blizzard publishes no portrait Forever cover with its title, so its
+	// Forever page's portrait key art (960x1880, textless) gets the page's
+	// logo drawn on; then that page's near-square cut of the same painting.
+	"wowf": {"World of Warcraft: Forever", []string{
+		"https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt09d4f876d494a584/6aa1ead14b66aa844291d284/masthead-bg-sm.jpg",
+		"https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt27ce9eca34bd523d/6aa1eb902c0580208d273e42/masthead-art-md.jpg",
+	}, "https://blz-contentstack-images.akamaized.net/v3/assets/blt9c12f249ac15c7ec/blt527dd61848a757c7/6aa3316cad92093ee45628fd/camelot-logo-gamepage.png"},
+}
+
+// battlenetUID is what a product.db uid may look like to be logged by name.
+var battlenetUID = regexp.MustCompile(`^[a-z0-9_.-]{1,32}$`)
+
+// storeProductID is a Microsoft Store product ID (9P8MK4NC0LJB). It goes into
+// the Store catalog lookup's query string.
+var storeProductID = regexp.MustCompile(`^[0-9A-Z]{12}$`)
+
+// storeCatalogURL is the public Microsoft Store catalog; %s is a product ID.
+const storeCatalogURL = "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=%s&market=US&languages=en-us"
+
+// storeArtPurposes are the Store catalog image kinds used for a Nexus game's
+// Moonlight art, best first. Nexus's own cover is the square BoxArt, which
+// Moonlight's portrait tiles squash; Poster is 2:3 and BrandedKeyArt ~3:4.
+// Poster is asked for at 600x900 (the image service scales on request): full
+// size can exceed catalogueMaxArtBytes.
+var storeArtPurposes = []struct{ purpose, query string }{
+	{"Poster", "?w=600&h=900"},
+	{"BrandedKeyArt", ""},
+}
 
 // heroicAppName is what a Heroic appName may look like to be launched: it is
 // put into a shell command line and a heroic:// URL.
@@ -122,10 +206,13 @@ const steamFullyInstalled = 4
 // write, so anything else would let them point the operator at in-cluster
 // services and read the reply back as an App's box art.
 // RomM's covers come from its metadata sources (IGDB, SteamGridDB, libretro
-// thumbnails, MobyGames).
+// thumbnails, MobyGames); Nexus's from the Microsoft Store and Xbox image CDNs;
+// Battle.net's from Blizzard's and Wikipedia's (battlenetProducts, fixed in code).
 var artHosts = []string{
 	"steamstatic.com", "akamaihd.net", "epicgames.com", "unrealengine.com", "gog-statics.com", "gog.com",
 	"igdb.com", "steamgriddb.com", "libretro.com", "mobygames.com",
+	"s-microsoft.com", "xboxlive.com",
+	"blz-contentstack-images.akamaized.net", "upload.wikimedia.org",
 }
 
 type CatalogueOptions struct {
@@ -135,6 +222,12 @@ type CatalogueOptions struct {
 	// existing catalogue Apps are left alone.
 	SteamBaseApp  string
 	HeroicBaseApp string
+	// NexusBaseApp names the App Xodus Nexus (Microsoft Store) games are
+	// copied from.
+	NexusBaseApp string
+	// BattlenetBaseApp names the App Battle.net (Blizzard) games are copied
+	// from.
+	BattlenetBaseApp string
 	// RomMBaseApp names the App RomM ROM entries are copied from. Only ever
 	// set on RomM's own Catalogue: a Catalogue syncs every store it has a
 	// base for, so the Library's would delete every RomM App as uninstalled.
@@ -144,29 +237,49 @@ type CatalogueOptions struct {
 // catalogueGame is one installed game found in the Library.
 type catalogueGame struct {
 	Store  string // v1alpha1types.CatalogueStore*
-	ID     string // Steam appid or Heroic appName
+	ID     string // Steam appid, Heroic appName, Nexus game ID or Battle.net uid
 	Title  string
 	ArtURL []string // tried in order
+	// Logo is a Battle.net game's logo URL, drawn over the top of its art.
+	Logo string
+	// StoreID is a Nexus game's Store product ID: its Store catalog art is
+	// tried ahead of ArtURL.
+	StoreID string
 	// Launch is the launch command line of a RomM game (core and ROM path);
 	// the other stores' are derived from Store and ID.
 	Launch string
+	// Owner is the User whose own library the game is installed in; "" for
+	// the shared library (and RomM).
+	Owner string
 }
 
 // Catalogue keeps one App per installed game in sync with the Library's Steam
 // and Heroic installs. Scan is driven by the LibraryController (one worker);
 // Sync and Refresh may run concurrently with it.
 type Catalogue struct {
-	Apps      v1alpha1client.AppInterface
+	Apps v1alpha1client.AppInterface
+	// Users, when set, lets Refresh delete the Apps of a User's own library
+	// once that User or their spec.library is gone (XERK-2502).
+	Users     v1alpha1client.UserInterface
 	Exec      PodExecutor
 	GamesPath string
 	// FetchArt returns the image at url; fetchArt by default.
 	FetchArt func(ctx context.Context, url string) ([]byte, error)
+	// StoreArt returns a Store product's portrait art URLs, best first;
+	// storeArt by default.
+	StoreArt func(ctx context.Context, storeID string) ([]string, error)
 	CatalogueOptions
 
-	now       func() time.Time
-	lastScan  time.Time
+	now func() time.Time
+	// lastScan is per library owner ("" the shared one). Only the
+	// LibraryController's one worker touches it.
+	lastScan  map[string]time.Time
 	artFailed map[string]time.Time
-	// mu serialises Sync and Refresh (artFailed, and their App writes).
+	// storeArt caches StoreArt per product: its last good URLs and when to
+	// look again (storeCatalogTTL after a success, catalogueArtRetry after a
+	// failure, which keeps the last good URLs).
+	storeArt map[string]storeArtEntry
+	// mu serialises Sync and Refresh (artFailed, storeArt, and their App writes).
 	mu sync.Mutex
 }
 
@@ -177,10 +290,18 @@ func NewCatalogue(apps v1alpha1client.AppInterface, exec PodExecutor, gamesPath 
 		Exec:             exec,
 		GamesPath:        gamesPath,
 		FetchArt:         func(ctx context.Context, u string) ([]byte, error) { return fetchArt(ctx, client, u) },
+		StoreArt:         func(ctx context.Context, id string) ([]string, error) { return storeArt(ctx, client, id) },
 		CatalogueOptions: options,
 		now:              time.Now,
+		lastScan:         map[string]time.Time{},
 		artFailed:        map[string]time.Time{},
+		storeArt:         map[string]storeArtEntry{},
 	}
+}
+
+type storeArtEntry struct {
+	urls []string
+	next time.Time
 }
 
 // nonPublicPrefixes are routable-looking ranges that are not the public
@@ -230,9 +351,9 @@ func newArtClient() *http.Client {
 	}}
 }
 
-// ScanDue reports whether a periodic scan is due.
-func (c *Catalogue) ScanDue() bool {
-	return c.now().Sub(c.lastScan) >= catalogueScanInterval
+// ScanDue reports whether a periodic scan of owner's library is due.
+func (c *Catalogue) ScanDue(owner string) bool {
+	return c.now().Sub(c.lastScan[owner]) >= catalogueScanInterval
 }
 
 // Scan reads the installed games from the running Library pod and syncs the
@@ -240,7 +361,8 @@ func (c *Catalogue) ScanDue() bool {
 // A scan that can't read or parse every file changes nothing, so a
 // half-written store never uninstalls a game.
 func (c *Catalogue) Scan(ctx context.Context, pod *corev1.Pod, artBudget time.Duration) error {
-	c.lastScan = c.now()
+	owner := v1alpha1types.LibraryOwnerOf(pod.Labels)
+	c.lastScan[owner] = c.now()
 	ctx, cancel := context.WithTimeout(ctx, libraryExecTimeout+artBudget+30*time.Second)
 	defer cancel()
 	execCtx, execCancel := context.WithTimeout(ctx, libraryExecTimeout)
@@ -257,16 +379,18 @@ func (c *Catalogue) Scan(ctx context.Context, pod *corev1.Pod, artBudget time.Du
 	if err != nil {
 		return err
 	}
-	return c.Sync(ctx, games, artBudget)
+	return c.syncLibrary(ctx, owner, games, artBudget)
 }
 
 // catalogueScanCommand tars every appmanifest in the default Steam library
 // and in library folders on the games volume (as steamDownloadsCommand looks
-// for downloads), plus Heroic's installed-games and library stores. tar frames
+// for downloads), plus Heroic's installed-games and library stores, Nexus's
+// launcher state and Battle.net's product.db. tar frames
 // each file with its size, and fails (exit 1) on a file that changed while
 // read, so a torn read fails the scan rather than parsing as fewer games.
 // Symlinks are followed (-h; tar would otherwise archive an empty entry); a
 // dangling one, an unreadable one, or a file over its size cap fails the scan.
+// Nexus's state is archived from a copy without its inline covers.
 func catalogueScanCommand(gamesPath string) []string {
 	// As the desktop user (exec runs as root): -h follows symlinks that user
 	// planted, which must not reach files only root can read.
@@ -287,7 +411,8 @@ reachable() {
     echo "$p is not readable by $(id -un)" >&2; exit 1
   fi
 }
-max_manifest=$1 max_store=$2 home=$3 games=$4; shift 4
+# $5, Nexus's state, stays in "$@" with the other stores.
+max_manifest=$1 max_store=$2 home=$3 games=$4 nexus=$5; shift 4
 for f in "$@" "$home/.local/share/Steam/steamapps/x" "$games/x" "$games/steamapps/x"; do reachable "$f"; done
 # Only folders Steam lists as libraries must be readable: an unrelated one
 # (ext4's root-only lost+found) is none of the scan's business.
@@ -315,17 +440,38 @@ for f do
   shift
   if [ ! -f "$f" ]; then
     [ -L "$f" ] && { echo "$f is a dangling symlink" >&2; exit 1; }
+    # A FIFO or directory planted at a store path is not "no games".
+    [ -e "$f" ] && { echo "$f is not a regular file" >&2; exit 1; }
     continue
   fi
   case $f in *.acf) max=$max_manifest ;; *) max=$max_store ;; esac
-  n=$(wc -c < "$f") || exit 1
+  if [ "$f" = "$nexus" ]; then
+    # Nexus inlines each game's logo (coverDataUrl, up to ~4 MB of base64),
+    # which a few dozen games take past the store cap. The scan never reads
+    # it, so blank it in a copy and archive that; the copy keeps the path's
+    # tail, which is how the operator finds the file. Only a value with no
+    # quote or escape is blanked, so the JSON stays as valid as it was.
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 1' HUP INT TERM
+    mkdir -p "$tmp/.config/xodus-nexus" || exit 1
+    # LC_ALL=C and no capture group: GNU sed under the image's UTF-8 locale
+    # took ~20s on 40 covers at the cap, and the scan has 25.
+    # head: a state still over the cap fails below without first filling
+    # the pod's /tmp. A sed that fails leaves a cut copy, which fails to parse.
+    LC_ALL=C sed 's/"coverDataUrl":[[:space:]]*"[^"\\]*"/"coverDataUrl": ""/g' "$f" | head -c $((max + 1)) > "$tmp/.config/xodus-nexus/launcher-state.json" || exit 1
+    archived=$tmp/.config/xodus-nexus/launcher-state.json
+  else
+    archived=$f
+  fi
+  n=$(wc -c < "$archived") || exit 1
   [ "$n" -gt "$max" ] && { echo "$f is $n bytes, over $max" >&2; exit 1; }
-  set -- "$@" "$f"
+  set -- "$@" "$archived"
 done
 [ $# -eq 0 ] && exit 0
-exec tar -chf - -- "$@"
+tar -chf - -- "$@"
 `, "sh", strconv.Itoa(catalogueMaxManifestBytes), strconv.Itoa(catalogueMaxStoreBytes), libraryHome, gamesPath,
-		heroicLegendaryInstalled, heroicGOGInstalled, heroicLegendaryLibrary, heroicGOGLibrary}
+		nexusState, heroicLegendaryInstalled, heroicGOGInstalled, heroicLegendaryLibrary, heroicGOGLibrary, battlenetProductDB}
 }
 
 // readTar returns the archive's files by name (tar drops the leading /).
@@ -382,6 +528,16 @@ func parseInstalls(files map[string][]byte) ([]catalogueGame, error) {
 		return nil, err
 	}
 	games = append(games, heroic...)
+	nexus, err := parseNexus(files)
+	if err != nil {
+		return nil, err
+	}
+	games = append(games, nexus...)
+	battlenet, err := parseBattlenet(files)
+	if err != nil {
+		return nil, err
+	}
+	games = append(games, battlenet...)
 	if len(games) > catalogueMaxGames {
 		return nil, fmt.Errorf("the Library reports %d games, more than the %d catalogued", len(games), catalogueMaxGames)
 	}
@@ -592,9 +748,12 @@ func parseHeroic(files map[string][]byte) ([]catalogueGame, error) {
 		}
 		return m
 	}
+	// Logged as a count and a few names, not a line each: the files are the
+	// desktop user's, and 8 MiB of bad appNames logged ~41 MB every scan.
+	unusable := map[string][]string{}
 	game := func(store, appName, title string, lib map[string]heroicLibraryGame) (catalogueGame, bool) {
 		if !heroicAppName.MatchString(appName) {
-			klog.Warningf("Catalogue: skipping %s game with unusable appName %q", store, appName)
+			unusable[store] = append(unusable[store], appName)
 			return catalogueGame{}, false
 		}
 		info := lib[appName]
@@ -626,8 +785,236 @@ func parseHeroic(files map[string][]byte) ([]catalogueGame, error) {
 			games = append(games, c)
 		}
 	}
+	for store, names := range unusable {
+		logUnusableIDs(store+" game appName", names)
+	}
 	sort.Slice(games, func(i, j int) bool { return games[i].Store+games[i].ID < games[j].Store+games[j].ID })
 	return games, nil
+}
+
+// logUnusableIDs logs one line for IDs a scan skipped: their count and the
+// first few, each cut to 64 characters, as the store files are user-written.
+func logUnusableIDs(what string, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	sort.Strings(ids)
+	shown := make([]string, 0, 5)
+	for _, id := range ids[:min(len(ids), 5)] {
+		shown = append(shown, fmt.Sprintf("%.64q", id))
+	}
+	klog.Warningf("Catalogue: skipping %d games with an unusable %s (%s)", len(ids), what, strings.Join(shown, ", "))
+}
+
+// parseNexus reads the games Xodus Nexus has installed from its launcher
+// state. No state file means no Nexus games; one without a games list fails
+// the scan (Nexus always writes the list, even empty). Only fully installed
+// games ("ready") get an App: "incomplete" is a download in progress.
+func parseNexus(files map[string][]byte) ([]catalogueGame, error) {
+	data, ok := heroicFile(files, nexusState)
+	if !ok {
+		return nil, nil
+	}
+	var state struct {
+		Games *[]struct {
+			ID           string `json:"id"`
+			Title        string `json:"title"`
+			InstallState string `json:"installState"`
+			CoverURL     string `json:"coverUrl"`
+			HeroURL      string `json:"heroUrl"`
+			StoreID      string `json:"storeId"`
+		} `json:"games"`
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", nexusState, err)
+	}
+	if state.Games == nil {
+		return nil, fmt.Errorf("parsing %s: no games list", nexusState)
+	}
+	var games []catalogueGame
+	var unusable []string
+	defer func() { logUnusableIDs("Nexus game ID", unusable) }()
+	for _, g := range *state.Games {
+		if g.InstallState != "ready" {
+			continue
+		}
+		if !nexusGameID.MatchString(g.ID) {
+			unusable = append(unusable, g.ID)
+			continue
+		}
+		c := catalogueGame{Store: v1alpha1types.CatalogueStoreNexus, ID: g.ID, Title: firstNonEmpty(g.Title, g.ID)}
+		if storeProductID.MatchString(g.StoreID) {
+			c.StoreID = g.StoreID
+		}
+		for _, u := range []string{g.CoverURL, g.HeroURL} {
+			// The Store's image URLs are often scheme-relative.
+			if strings.HasPrefix(u, "//") {
+				u = "https:" + u
+			}
+			if u != "" {
+				c.ArtURL = append(c.ArtURL, u)
+			}
+		}
+		games = append(games, c)
+	}
+	sort.Slice(games, func(i, j int) bool { return games[i].ID < games[j].ID })
+	return games, nil
+}
+
+// parseBattlenet reads the Blizzard games installed with Battle.net from its
+// Agent's product.db: no file means no games; an empty or malformed one fails
+// the scan. Only products whose install has completed, and whose uid is in
+// battlenetProducts, get an App.
+//
+// The layout (Blizzard's ProductDb.proto, as Lutris reads it): Database has
+// product_install = 1 (repeated); ProductInstall has uid = 1 and
+// cached_product_state = 4; CachedProductState has base_product_state = 1;
+// BaseProductState has installed = 1 (bool).
+func parseBattlenet(files map[string][]byte) ([]catalogueGame, error) {
+	data, ok := heroicFile(files, battlenetProductDB)
+	if !ok {
+		return nil, nil
+	}
+	// An installed client always lists itself (agent, battle.net), so an
+	// empty file is a torn or truncated one, not "no games".
+	if len(data) == 0 {
+		return nil, fmt.Errorf("parsing %s: empty", battlenetProductDB)
+	}
+	installed := map[string]bool{}
+	err := protoWalk(data, func(num, wire, _ uint64, field []byte) error {
+		if num != 1 {
+			return nil
+		}
+		if wire != protoBytes {
+			return errors.New("product_install is not a message")
+		}
+		uid, done, err := parseBattlenetInstall(field)
+		if err != nil {
+			return err
+		}
+		installed[uid] = installed[uid] || done
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("parsing %s: %w", battlenetProductDB, err)
+	}
+	var games []catalogueGame
+	// Logged as a few names and a count: the file is the desktop user's, and
+	// one line per entry let 8 MiB of uids log ~120 MB every scan.
+	var skipped []string
+	unusable := 0
+	for uid, done := range installed {
+		product, known := battlenetProducts[uid]
+		switch {
+		case !done || uid == "agent" || uid == "battle.net":
+		case !known && battlenetUID.MatchString(uid):
+			skipped = append(skipped, uid)
+		case !known:
+			unusable++
+		default:
+			games = append(games, catalogueGame{Store: v1alpha1types.CatalogueStoreBattlenet, ID: uid, Title: product.title, ArtURL: product.art, Logo: product.logo})
+		}
+	}
+	if len(skipped) > 0 || unusable > 0 {
+		sort.Strings(skipped)
+		klog.Infof("Catalogue: skipping %d installed Battle.net products launch-battlenet does not play (%q) and %d with an unusable uid",
+			len(skipped), skipped[:min(len(skipped), 5)], unusable)
+	}
+	sort.Slice(games, func(i, j int) bool { return games[i].ID < games[j].ID })
+	return games, nil
+}
+
+// parseBattlenetInstall reads a ProductInstall's uid and whether its
+// install has completed (cached_product_state.base_product_state.installed).
+// A known field in another wire type than the schema's is a file this parser
+// doesn't understand, so it fails the scan.
+func parseBattlenetInstall(msg []byte) (uid string, installed bool, err error) {
+	// field returns fn for a message's field num, of the given wire type.
+	field := func(num, want uint64, fn func(v uint64, field []byte) error) func(n, wire, v uint64, f []byte) error {
+		return func(n, wire, v uint64, f []byte) error {
+			if n != num {
+				return nil
+			}
+			if wire != want {
+				return fmt.Errorf("field %d has wire type %d, want %d", num, wire, want)
+			}
+			return fn(v, f)
+		}
+	}
+	installedFlag := field(1, protoVarint, func(v uint64, _ []byte) error { installed = v != 0; return nil })
+	baseState := field(1, protoBytes, func(_ uint64, f []byte) error { return protoWalk(f, installedFlag) })
+	cachedState := field(4, protoBytes, func(_ uint64, f []byte) error { return protoWalk(f, baseState) })
+	uidField := field(1, protoBytes, func(_ uint64, f []byte) error { uid = string(f); return nil })
+	err = protoWalk(msg, func(n, wire, v uint64, f []byte) error {
+		if uidErr := uidField(n, wire, v, f); uidErr != nil {
+			return uidErr
+		}
+		return cachedState(n, wire, v, f)
+	})
+	if err == nil && uid == "" {
+		err = errors.New("a product_install has no uid")
+	}
+	return uid, installed, err
+}
+
+// Protobuf wire types protoWalk passes on.
+const (
+	protoVarint = 0
+	protoBytes  = 2
+)
+
+// protoWalk calls fn with each field of a protobuf message: its number, wire
+// type and value (a varint's in v, a length-delimited field's bytes in
+// field). It reads only within msg and never recurses on its own, so a
+// hostile file can neither overrun it nor nest it to death. Groups (wire
+// types 3 and 4, long deprecated) are an error.
+func protoWalk(msg []byte, fn func(num, wire, v uint64, field []byte) error) error {
+	for len(msg) > 0 {
+		key, n := binary.Uvarint(msg)
+		if n <= 0 {
+			return errors.New("bad field key")
+		}
+		msg = msg[n:]
+		num, wire := key>>3, key&7
+		if num == 0 || num > 1<<29-1 {
+			return errors.New("field number out of range")
+		}
+		var v uint64
+		var field []byte
+		switch wire {
+		case protoVarint:
+			if v, n = binary.Uvarint(msg); n <= 0 {
+				return errors.New("bad varint")
+			}
+			msg = msg[n:]
+		case 1, 5: // fixed64, fixed32
+			size := 8
+			if wire == 5 {
+				size = 4
+			}
+			if len(msg) < size {
+				return errors.New("truncated fixed-width field")
+			}
+			msg = msg[size:]
+		case protoBytes:
+			size, n := binary.Uvarint(msg)
+			if n <= 0 {
+				return errors.New("bad length")
+			}
+			msg = msg[n:]
+			if size > uint64(len(msg)) {
+				return errors.New("truncated length-delimited field")
+			}
+			end := int(size) //nolint:gosec // at most len(msg), checked above
+			field, msg = msg[:end:end], msg[end:]
+		default:
+			return fmt.Errorf("unsupported wire type %d", wire)
+		}
+		if err := fn(num, wire, v, field); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // heroicFile finds a Heroic store among the scanned files by its path below
@@ -655,6 +1042,18 @@ func firstNonEmpty(s ...string) string {
 // of the real ID appended when the ID had to be changed to be a valid name
 // (Heroic appNames are case-sensitive and may hold '.' or '_').
 func catalogueAppName(store, id string) string {
+	return catalogueOwnedAppName("", store, id)
+}
+
+// catalogueOwnedAppName is catalogueAppName for a game in owner's own
+// library: <owner>-<store>-<id>, so two Users' copies of a game never share
+// a name. The User CRD caps an owner at 40 characters, leaving room for the
+// store and the hash.
+func catalogueOwnedAppName(owner, store, id string) string {
+	prefix := store
+	if owner != "" {
+		prefix = owner + "-" + store
+	}
 	var sb strings.Builder
 	for _, r := range strings.ToLower(id) {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
@@ -664,13 +1063,13 @@ func catalogueAppName(store, id string) string {
 		}
 	}
 	safe := strings.Trim(sb.String(), "-")
-	if safe == id && len(store)+1+len(safe) <= 63 {
-		return store + "-" + safe
+	if safe == id && len(prefix)+1+len(safe) <= 63 {
+		return prefix + "-" + safe
 	}
 	h := fnv.New32a()
 	h.Write([]byte(id))
-	safe = strings.TrimRight(safe[:min(len(safe), 63-len(store)-10)], "-")
-	return fmt.Sprintf("%s-%s-%08x", store, safe, h.Sum32())
+	safe = strings.TrimRight(safe[:min(len(safe), max(0, 63-len(prefix)-10))], "-")
+	return fmt.Sprintf("%s-%s-%08x", prefix, safe, h.Sum32())
 }
 
 // catalogueMoonlightID is the game's Moonlight app ID: stable, and in
@@ -682,13 +1081,21 @@ func catalogueMoonlightID(store, id string) int {
 }
 
 // launchCommand is the shell command line that starts the game. IDs are
-// checked (numeric, heroicAppName) before they get here.
+// checked (numeric, heroicAppName, nexusGameID, battlenetProducts) before they get here.
 func launchCommand(game *catalogueGame) string {
 	switch game.Store {
 	case v1alpha1types.CatalogueStoreRomM:
 		return game.Launch
 	case v1alpha1types.CatalogueStoreSteam:
 		return "steam -applaunch " + game.ID
+	case v1alpha1types.CatalogueStoreNexus:
+		// Starts the game without the launcher window; Nexus quits when the
+		// game exits, which ends the session.
+		return "xodus-nexus --launch-game " + game.ID
+	case v1alpha1types.CatalogueStoreBattlenet:
+		// For the record: the battlenet image's startup reads the uid from
+		// BATTLENET_PRODUCT (set by syncApp), so it never joins a shell line.
+		return "/opt/direwolf/launch-battlenet " + game.ID
 	}
 	runner := "legendary"
 	if game.Store == v1alpha1types.CatalogueStoreGOG {
@@ -716,13 +1123,19 @@ func truncateTitle(s string) string {
 // the changed and deletes those whose game is gone, for each launcher whose
 // base App is set and readable. Box art is fetched for at most artBudget.
 func (c *Catalogue) Sync(ctx context.Context, games []catalogueGame, artBudget time.Duration) error {
+	return c.syncLibrary(ctx, "", games, artBudget)
+}
+
+// syncLibrary is Sync for the games of owner's library ("" the shared one):
+// only that library's Apps are created, updated or deleted.
+func (c *Catalogue) syncLibrary(ctx context.Context, owner string, games []catalogueGame, artBudget time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	bases, errs := c.bases(ctx)
 	if len(bases) == 0 {
 		return errors.Join(errs...)
 	}
-	existing, err := c.catalogueApps(ctx, bases)
+	existing, err := c.catalogueApps(ctx, owner, bases)
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
@@ -732,12 +1145,13 @@ func (c *Catalogue) Sync(ctx context.Context, games []catalogueGame, artBudget t
 	wanted := map[string]bool{}
 	ids := map[int]string{}
 	for i := range games {
-		game := &games[i]
+		game := games[i]
+		game.Owner = owner
 		base := bases[game.Store]
 		if base == nil {
 			continue
 		}
-		name := catalogueAppName(game.Store, game.ID)
+		name := catalogueOwnedAppName(owner, game.Store, game.ID)
 		if wanted[name] {
 			continue // the same game in two Steam library folders
 		}
@@ -749,7 +1163,7 @@ func (c *Catalogue) Sync(ctx context.Context, games []catalogueGame, artBudget t
 			continue
 		}
 		ids[id] = name
-		if err := c.syncApp(ctx, artCtx, base, game, name, existing[name]); err != nil {
+		if err := c.syncApp(ctx, artCtx, base, &game, name, existing[name]); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -766,19 +1180,31 @@ func (c *Catalogue) Sync(ctx context.Context, games []catalogueGame, artBudget t
 	return errors.Join(errs...)
 }
 
+// baseApps is every launcher's base App name (empty: not configured) and the
+// stores copied from it. Both bases and BaseAppChanges read it, so a launcher
+// added here is both synced and watched.
+func (o CatalogueOptions) baseApps() []struct {
+	name   string
+	stores []string
+} {
+	return []struct {
+		name   string
+		stores []string
+	}{
+		{o.SteamBaseApp, []string{v1alpha1types.CatalogueStoreSteam}},
+		{o.HeroicBaseApp, []string{v1alpha1types.CatalogueStoreEpic, v1alpha1types.CatalogueStoreGOG}},
+		{o.RomMBaseApp, []string{v1alpha1types.CatalogueStoreRomM}},
+		{o.NexusBaseApp, []string{v1alpha1types.CatalogueStoreNexus}},
+		{o.BattlenetBaseApp, []string{v1alpha1types.CatalogueStoreBattlenet}},
+	}
+}
+
 // bases reads each configured launcher's base App, by store. A launcher whose
 // base App is missing or unusable is left out, with an error.
 func (c *Catalogue) bases(ctx context.Context) (map[string]*v1alpha1types.App, []error) {
 	bases := map[string]*v1alpha1types.App{}
 	var errs []error
-	for _, b := range []struct {
-		name   string
-		stores []string
-	}{
-		{c.SteamBaseApp, []string{v1alpha1types.CatalogueStoreSteam}},
-		{c.HeroicBaseApp, []string{v1alpha1types.CatalogueStoreEpic, v1alpha1types.CatalogueStoreGOG}},
-		{c.RomMBaseApp, []string{v1alpha1types.CatalogueStoreRomM}},
-	} {
+	for _, b := range c.baseApps() {
 		if b.name == "" {
 			continue
 		}
@@ -798,7 +1224,8 @@ func (c *Catalogue) bases(ctx context.Context) (map[string]*v1alpha1types.App, [
 	return bases, errs
 }
 
-// catalogueSelector selects the catalogue Apps of the stores in bases.
+// catalogueSelector selects the catalogue Apps of the stores in bases, of
+// every library.
 func catalogueSelector(bases map[string]*v1alpha1types.App) (string, error) {
 	stores := make([]string, 0, len(bases))
 	for s := range bases {
@@ -811,12 +1238,23 @@ func catalogueSelector(bases map[string]*v1alpha1types.App) (string, error) {
 	return labels.NewSelector().Add(*req).String(), nil
 }
 
-// catalogueApps lists, by name, the catalogue Apps of the stores in bases.
-func (c *Catalogue) catalogueApps(ctx context.Context, bases map[string]*v1alpha1types.App) (map[string]*v1alpha1types.App, error) {
+// catalogueApps lists, by name, the catalogue Apps of the stores in bases
+// made from owner's library ("" the shared one). Another library's are never
+// touched: its games are not in this scan.
+func (c *Catalogue) catalogueApps(ctx context.Context, owner string, bases map[string]*v1alpha1types.App) (map[string]*v1alpha1types.App, error) {
 	selector, err := catalogueSelector(bases)
 	if err != nil {
 		return nil, err
 	}
+	op, values := selection.DoesNotExist, []string(nil)
+	if owner != "" {
+		op, values = selection.Equals, []string{owner}
+	}
+	ownerReq, err := labels.NewRequirement(v1alpha1types.LibraryOwnerLabel, op, values)
+	if err != nil {
+		return nil, fmt.Errorf("building catalogue selector: %w", err)
+	}
+	selector += "," + ownerReq.String()
 	// From the API server, not a cache: a stale list would recreate or keep
 	// Apps the last scan already handled.
 	list, err := c.Apps.List(ctx, metav1.ListOptions{LabelSelector: selector})
@@ -833,8 +1271,10 @@ func (c *Catalogue) catalogueApps(ctx context.Context, bases map[string]*v1alpha
 // Refresh re-copies each base App onto the catalogue Apps made from it,
 // without a scan, so a base App change reaches the games before the Library
 // next runs (XERK-1963). Each App's game is read back from the App itself
-// (store label, ID annotation, title, launch command); it creates and
-// deletes nothing and fetches no art.
+// (store label, ID annotation, title, launch command); it creates nothing
+// and fetches no art. It deletes only the Apps of a User's own library whose
+// User is gone or no longer has spec.library (XERK-2502): no scan of that
+// library will ever run again to remove them.
 func (c *Catalogue) Refresh(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -850,6 +1290,7 @@ func (c *Catalogue) Refresh(ctx context.Context) error {
 	// them all held every cover twice over (JSON and decoded) on top of the
 	// App informer's copy, every catalogueRefreshInterval.
 	opts := metav1.ListOptions{LabelSelector: selector, Limit: catalogueRefreshPageSize}
+	ownerGone := map[string]bool{}
 	for {
 		list, err := c.Apps.List(ctx, opts)
 		if err != nil {
@@ -857,6 +1298,26 @@ func (c *Catalogue) Refresh(ctx context.Context) error {
 		}
 		for i := range list.Items {
 			app := &list.Items[i]
+			if owner := v1alpha1types.LibraryOwnerOf(app.Labels); owner != "" && c.Users != nil {
+				gone, known := ownerGone[owner]
+				if !known {
+					gone, err = c.libraryGone(ctx, owner)
+					if err != nil {
+						// Fail closed: keep the App, and re-copy the base onto it.
+						errs = append(errs, err)
+					} else {
+						ownerGone[owner] = gone
+					}
+				}
+				if gone {
+					klog.Infof("Catalogue: %s (%s) is from %s's own library, which is gone; deleting its App", app.Spec.Title, app.Name, owner)
+					err := c.Apps.Delete(ctx, app.Name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &app.UID}})
+					if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+						errs = append(errs, fmt.Errorf("deleting App %s: %w", app.Name, err))
+					}
+					continue
+				}
+			}
 			game, err := catalogueGameOf(app)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("catalogue App %s: %w", app.Name, err))
@@ -874,6 +1335,20 @@ func (c *Catalogue) Refresh(ctx context.Context) error {
 	}
 }
 
+// libraryGone reports whether owner's own library is gone: no User owner, or
+// one without spec.library. Read live, not from a cache: a lagging User watch
+// would delete the Apps of a User just created or given a library.
+func (c *Catalogue) libraryGone(ctx context.Context, owner string) (bool, error) {
+	user, err := c.Users.Get(ctx, owner, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("looking up library owner %s: %w", owner, err)
+	}
+	return user.LibraryOwner() != owner, nil
+}
+
 // catalogueGameOf is the game a catalogue App was made for, as a scan would
 // have found it. The ID annotation goes into a shell line, so it is checked
 // as a scan checks an ID, and must still give the App's name.
@@ -882,18 +1357,27 @@ func catalogueGameOf(app *v1alpha1types.App) (catalogueGame, error) {
 		Store: app.Labels[v1alpha1types.CatalogueLabel],
 		ID:    app.Annotations[catalogueIDAnnotation],
 		Title: app.Spec.Title,
+		Owner: v1alpha1types.LibraryOwnerOf(app.Labels),
 	}
 	switch game.Store {
 	case v1alpha1types.CatalogueStoreSteam, v1alpha1types.CatalogueStoreRomM:
 		if n, err := strconv.ParseUint(game.ID, 10, 32); err != nil || n == 0 || strconv.FormatUint(n, 10) != game.ID {
 			return game, errors.New("its catalogue ID is not a canonical non-zero number")
 		}
+	case v1alpha1types.CatalogueStoreNexus:
+		if !nexusGameID.MatchString(game.ID) {
+			return game, errors.New("its catalogue ID is not a valid Nexus game ID")
+		}
+	case v1alpha1types.CatalogueStoreBattlenet:
+		if _, ok := battlenetProducts[game.ID]; !ok {
+			return game, errors.New("its catalogue ID is not a catalogued Battle.net product")
+		}
 	default:
 		if !heroicAppName.MatchString(game.ID) {
 			return game, errors.New("its catalogue ID is not a valid Heroic appName")
 		}
 	}
-	if catalogueAppName(game.Store, game.ID) != app.Name {
+	if catalogueOwnedAppName(game.Owner, game.Store, game.ID) != app.Name {
 		return game, errors.New("its catalogue ID does not match its name")
 	}
 	if game.Store == v1alpha1types.CatalogueStoreRomM {
@@ -931,8 +1415,18 @@ func (c *Catalogue) RunRefresh(ctx context.Context, changed <-chan struct{}) {
 }
 
 // BaseAppChanges signals (coalesced, never blocking the informer) when one of
-// the named Apps is added or its spec changes.
-func BaseAppChanges(informer cache.SharedIndexInformer, names ...string) (<-chan struct{}, error) {
+// the Catalogue's base Apps is added or its spec changes.
+func (c *Catalogue) BaseAppChanges(informer cache.SharedIndexInformer) (<-chan struct{}, error) {
+	var names []string
+	for _, b := range c.baseApps() {
+		if b.name != "" {
+			names = append(names, b.name)
+		}
+	}
+	return baseAppChanges(informer, names...)
+}
+
+func baseAppChanges(informer cache.SharedIndexInformer, names ...string) (<-chan struct{}, error) {
 	changed := make(chan struct{}, 1)
 	signal := func(obj any) {
 		if app, ok := obj.(*v1alpha1types.App); ok && slices.Contains(names, app.Name) {
@@ -983,6 +1477,9 @@ func (c *Catalogue) syncApp(ctx, artCtx context.Context, base *v1alpha1types.App
 	for i := range spec.Template.Spec.Containers {
 		ctr := &spec.Template.Spec.Containers[i]
 		ctr.Env = setEnv(ctr.Env, LaunchCommandEnv, launchCommand(game))
+		if game.Store == v1alpha1types.CatalogueStoreBattlenet {
+			ctr.Env = setEnv(ctr.Env, battlenetProductEnv, game.ID)
+		}
 	}
 
 	app := &v1alpha1types.App{ObjectMeta: metav1.ObjectMeta{Name: name}}
@@ -998,6 +1495,11 @@ func (c *Catalogue) syncApp(ctx, artCtx context.Context, base *v1alpha1types.App
 		app.Annotations = map[string]string{}
 	}
 	app.Labels[v1alpha1types.CatalogueLabel] = game.Store
+	if game.Owner != "" {
+		app.Labels[v1alpha1types.LibraryOwnerLabel] = game.Owner
+	} else {
+		delete(app.Labels, v1alpha1types.LibraryOwnerLabel)
+	}
 	app.Annotations[catalogueIDAnnotation] = game.ID
 	// Keep fetched art; the base App's stands in until there is some (the
 	// CRD rejects an empty appAssetWebP).
@@ -1034,12 +1536,19 @@ func (c *Catalogue) syncApp(ctx, artCtx context.Context, base *v1alpha1types.App
 // every URL failing (retried after catalogueArtRetry), or ctx (the scan's
 // art budget) done.
 func (c *Catalogue) art(ctx context.Context, game *catalogueGame, fetchedFrom string) (art []byte, from string) {
-	for _, u := range game.ArtURL {
-		if u == fetchedFrom {
+	candidates := game.ArtURL
+	if game.StoreID != "" {
+		candidates = append(c.storeArtURLs(ctx, game.StoreID), game.ArtURL...)
+	}
+	for _, u := range candidates {
+		if artSource(u, game.Logo) == fetchedFrom {
 			return nil, ""
 		}
 		if ctx.Err() != nil {
 			return nil, ""
+		}
+		if failed, ok := c.artFailed[game.Logo]; game.Logo != "" && ok && c.now().Sub(failed) < catalogueArtRetry {
+			return nil, "" // no cover without its logo; retried with the logo
 		}
 		if parsed, err := url.Parse(u); err != nil || checkArtURL(parsed) != nil {
 			continue
@@ -1048,6 +1557,17 @@ func (c *Catalogue) art(ctx context.Context, game *catalogueGame, fetchedFrom st
 			continue
 		}
 		data, err := c.FetchArt(ctx, u)
+		if err == nil && game.Logo != "" {
+			data, err = c.withLogo(ctx, data, game.Logo)
+			if errors.Is(err, errLogo) {
+				// The logo's fault, not the art's: every candidate needs it.
+				klog.V(2).Infof("Catalogue: no box art for %s: %v", game.Title, err)
+				if ctx.Err() == nil {
+					c.artFailed[game.Logo] = c.now()
+				}
+				return nil, ""
+			}
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, "" // out of budget, not the URL's fault
@@ -1057,9 +1577,194 @@ func (c *Catalogue) art(ctx context.Context, game *catalogueGame, fetchedFrom st
 			continue
 		}
 		delete(c.artFailed, u)
-		return data, u
+		return data, artSource(u, game.Logo)
 	}
 	return nil, ""
+}
+
+// artSource is what catalogueArtAnnotation records for art fetched from u
+// with logo drawn on: u alone without a logo, so a logo added or changed
+// makes art() fetch the cover again.
+func artSource(u, logo string) string {
+	if logo == "" {
+		return u
+	}
+	return u + " " + logo // a space never appears in a URL art() fetches
+}
+
+// withLogo returns art with the logo at logoURL drawn across its top, as a
+// JPEG scaled to fit the box art moonlight-proxy serves. Both images are
+// fixed URLs of battlenetProducts, fetched (and so size-checked) by FetchArt.
+func (c *Catalogue) withLogo(ctx context.Context, art []byte, logoURL string) ([]byte, error) {
+	logoData, err := c.FetchArt(ctx, logoURL)
+	if err != nil {
+		return nil, fmt.Errorf("%w %s: %w", errLogo, logoURL, err)
+	}
+	bg, err := decodeCover(art)
+	if err != nil {
+		return nil, err
+	}
+	logo, err := decodeCover(logoData)
+	if err != nil {
+		return nil, fmt.Errorf("%w %s: %w", errLogo, logoURL, err)
+	}
+	// ApproxBiLinear, as moonlight-proxy's fitWithin: the kernel scalers
+	// allocate a float buffer of dst width x src height, hundreds of MB for a
+	// 4096px source, against the operator's 256Mi limit.
+	// Draw at the size served (moonlight-proxy fits covers in 600x800), so
+	// the App stores no more than is shown.
+	b := bg.Bounds()
+	scale := min(1, float64(logoCoverWidth)/float64(b.Dx()), float64(logoCoverHeight)/float64(b.Dy()))
+	cover := image.NewRGBA(image.Rect(0, 0, max(1, int(float64(b.Dx())*scale)), max(1, int(float64(b.Dy())*scale))))
+	xdraw.ApproxBiLinear.Scale(cover, cover.Bounds(), bg, b, xdraw.Src, nil)
+	// The logo spans 85% of the width, a small margin below the top edge.
+	cw, ch := cover.Bounds().Dx(), cover.Bounds().Dy()
+	lb := logo.Bounds()
+	lw := cw * 85 / 100
+	lh := max(1, lw*lb.Dy()/lb.Dx())
+	if lh > ch/2 { // a tall logo: at most half the cover, same aspect
+		lh = max(1, ch/2)
+		lw = max(1, lh*lb.Dx()/lb.Dy())
+	}
+	at := image.Rect((cw-lw)/2, ch*4/100, (cw-lw)/2+lw, ch*4/100+lh)
+	xdraw.ApproxBiLinear.Scale(cover, at, logo, lb, xdraw.Over, nil)
+	var out bytes.Buffer
+	if err := jpeg.Encode(&out, cover, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, fmt.Errorf("encoding cover: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+// errLogo marks a withLogo failure caused by the logo, not the art.
+var errLogo = errors.New("logo")
+
+// decodeCover decodes an image fetchArt accepted (PNG, JPEG or WebP) of at
+// most logoCoverMaxPixels: withLogo holds two decoded at once, and a 4096²
+// 16-bit PNG alone is 128 MiB, against the operator's 256Mi limit.
+func decodeCover(data []byte) (image.Image, error) {
+	formats := []struct {
+		config func(io.Reader) (image.Config, error)
+		decode func(io.Reader) (image.Image, error)
+	}{{png.DecodeConfig, png.Decode}, {jpeg.DecodeConfig, jpeg.Decode}, {webp.DecodeConfig, webp.Decode}}
+	for _, f := range formats {
+		cfg, err := f.config(bytes.NewReader(data))
+		if err != nil {
+			continue
+		}
+		if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > logoCoverMaxPixels {
+			return nil, fmt.Errorf("decoding cover: %dx%d is over %d pixels", cfg.Width, cfg.Height, logoCoverMaxPixels)
+		}
+		return f.decode(bytes.NewReader(data))
+	}
+	return nil, errors.New("decoding cover: not a PNG, JPEG or WebP")
+}
+
+// storeArtURLs returns a Store product's portrait art URLs from the cache, or
+// looks them up (none on failure: the game keeps its other art).
+//
+// A failed lookup keeps the last good URLs: dropping them would put the
+// square cover back on every App until the next lookup, then the poster again.
+func (c *Catalogue) storeArtURLs(ctx context.Context, storeID string) []string {
+	e, ok := c.storeArt[storeID]
+	if ok && c.now().Before(e.next) {
+		return e.urls
+	}
+	if ctx.Err() != nil {
+		return e.urls
+	}
+	urls, err := c.StoreArt(ctx, storeID)
+	switch {
+	case err != nil && ctx.Err() != nil:
+		return e.urls // out of budget, not the lookup's fault
+	case err != nil:
+		klog.V(2).Infof("Catalogue: no Store catalog art for %s: %v", storeID, err)
+		c.storeArt[storeID] = storeArtEntry{urls: e.urls, next: c.now().Add(catalogueArtRetry)}
+	default:
+		c.storeArt[storeID] = storeArtEntry{urls: urls, next: c.now().Add(storeCatalogTTL)}
+	}
+	return c.storeArt[storeID].urls
+}
+
+// storeArt looks a product up in the Store catalog and returns its
+// storeArtPurposes images' URLs, best first. Only URLs checkArtURL allows are
+// returned; the images are then fetched like any other box art.
+func storeArt(ctx context.Context, client *http.Client, storeID string) ([]string, error) {
+	if !storeProductID.MatchString(storeID) {
+		return nil, fmt.Errorf("invalid Store product ID %q", storeID)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(storeCatalogURL, storeID), http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("building Store catalog request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("querying the Store catalog: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("querying the Store catalog: %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, storeCatalogMaxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading the Store catalog: %w", err)
+	}
+	if len(data) > storeCatalogMaxBytes {
+		return nil, fmt.Errorf("the Store catalog reply is over %d bytes", storeCatalogMaxBytes)
+	}
+	return parseStoreArt(data, storeID)
+}
+
+// parseStoreArt picks storeID's storeArtPurposes image URLs out of a Store
+// catalog reply.
+func parseStoreArt(data []byte, storeID string) ([]string, error) {
+	var reply struct {
+		Products []struct {
+			ProductID           string `json:"ProductId"`
+			LocalizedProperties []struct {
+				Images []struct {
+					ImagePurpose string `json:"ImagePurpose"`
+					URI          string `json:"Uri"`
+				} `json:"Images"`
+			} `json:"LocalizedProperties"`
+		} `json:"Products"`
+	}
+	if err := json.Unmarshal(data, &reply); err != nil {
+		return nil, fmt.Errorf("parsing the Store catalog reply: %w", err)
+	}
+	var urls []string
+	seen := map[string]bool{}
+	for _, p := range reply.Products {
+		if p.ProductID != storeID {
+			continue
+		}
+		for _, want := range storeArtPurposes {
+			for _, lp := range p.LocalizedProperties {
+				for _, img := range lp.Images {
+					if img.ImagePurpose != want.purpose {
+						continue
+					}
+					u := img.URI
+					if strings.HasPrefix(u, "//") {
+						u = "https:" + u
+					}
+					// No query or fragment of its own: want.query is appended.
+					parsed, err := url.Parse(u)
+					if err != nil || checkArtURL(parsed) != nil || strings.ContainsAny(u, "?# ") {
+						continue
+					}
+					if u += want.query; !seen[u] {
+						seen[u] = true
+						urls = append(urls, u)
+					}
+					// art tries these in turn within the scan's art budget.
+					if len(urls) == storeArtMaxURLs {
+						return urls, nil
+					}
+				}
+			}
+		}
+	}
+	return urls, nil
 }
 
 // setEnv sets name=value in env, replacing any earlier value.
@@ -1087,6 +1792,9 @@ func checkArtURL(u *url.URL) error {
 	return fmt.Errorf("box art host %q is not allowed", host)
 }
 
+// artUserAgent identifies box art fetches, as Wikimedia's policy asks.
+const artUserAgent = "direwolf-catalogue/1.0 (https://github.com/xerktech/fenrir)"
+
 // fetchArt downloads a box art image: from an allowed host, at most
 // catalogueMaxArtBytes, and a PNG, JPEG or WebP (what moonlight-proxy can
 // serve as the cover).
@@ -1102,6 +1810,8 @@ func fetchArt(ctx context.Context, client *http.Client, rawURL string) ([]byte, 
 	if err != nil {
 		return nil, fmt.Errorf("building box art request: %w", err)
 	}
+	// Wikimedia refuses Go's default User-Agent (403).
+	req.Header.Set("User-Agent", artUserAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetching box art: %w", err)

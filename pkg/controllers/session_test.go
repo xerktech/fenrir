@@ -489,7 +489,6 @@ func TestSessionPodOperatorContainerNames(t *testing.T) {
 	}
 	want := []string{
 		v1alpha1types.InitContainerName,
-		v1alpha1types.LoopbackShimContainerName,
 		v1alpha1types.WolfAgentContainerName,
 		v1alpha1types.PulseAudioContainerName,
 		v1alpha1types.WolfContainerName,
@@ -524,6 +523,64 @@ func TestSessionPodDropsAppMknod(t *testing.T) {
 			}
 		}
 	}
+}
+
+// wolf-agent is on the node's network namespace: by default it keeps only
+// the MKNOD it hotplugs controllers with (XERK-2143).
+func TestSessionPodConfinesWolfAgent(t *testing.T) {
+	_, _, _, pod := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/steam.yaml") //nolint:dogsled // only the Pod matters here
+	for _, ctr := range pod.Spec.Containers {
+		if ctr.Name != v1alpha1types.WolfAgentContainerName {
+			continue
+		}
+		sc := ctr.SecurityContext
+		if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+			t.Fatalf("wolf-agent securityContext = %+v, want allowPrivilegeEscalation false", sc)
+		}
+		if caps := sc.Capabilities; caps == nil || !slices.Equal(caps.Drop, []corev1.Capability{"ALL"}) ||
+			!slices.Equal(caps.Add, []corev1.Capability{"MKNOD"}) {
+			t.Errorf("wolf-agent capabilities = %+v, want drop ALL, add MKNOD", caps)
+		}
+		return
+	}
+	t.Fatal("no wolf-agent container")
+}
+
+// A User's wolfAgent securityContext replaces the default whole.
+func TestSessionPodKeepsWolfAgentPolicySecurityContext(t *testing.T) {
+	data, err := os.ReadFile("../../examples/user.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var user v1alpha1api.User
+	if err = sigsyaml.Unmarshal(data, &user); err != nil {
+		t.Fatal(err)
+	}
+	if user.Spec.SidecarPolicies == nil {
+		user.Spec.SidecarPolicies = &v1alpha1api.SidecarPolicies{}
+	}
+	if user.Spec.SidecarPolicies.WolfAgent == nil {
+		user.Spec.SidecarPolicies.WolfAgent = &v1alpha1api.SidecarPolicy{}
+	}
+	user.Spec.SidecarPolicies.WolfAgent.SecurityContext = &corev1.SecurityContext{RunAsUser: new(int64(1234))}
+	if data, err = sigsyaml.Marshal(&user); err != nil {
+		t.Fatal(err)
+	}
+	userPath := filepath.Join(t.TempDir(), "user.yaml")
+	if err = os.WriteFile(userPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _, pod := reconcileFixtures(t, userPath, "../../examples/steam.yaml") //nolint:dogsled // only the Pod matters here
+	for _, ctr := range pod.Spec.Containers {
+		if ctr.Name != v1alpha1types.WolfAgentContainerName {
+			continue
+		}
+		if sc := ctr.SecurityContext; sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 1234 || sc.Capabilities != nil {
+			t.Errorf("wolf-agent securityContext = %+v, want the policy's alone", sc)
+		}
+		return
+	}
+	t.Fatal("no wolf-agent container")
 }
 
 func TestSessionPodMountsNoServiceAccountToken(t *testing.T) {
@@ -614,7 +671,7 @@ func TestWolfCommandPicksClaimedRenderNode(t *testing.T) {
 	}
 	dri := t.TempDir()
 	script := strings.ReplaceAll(wolfCommand[2], "/dev/dri/", dri+"/")
-	script = strings.ReplaceAll(script, wolfLoopbackShimPath, loadableLib(t))
+	script = strings.ReplaceAll(script, wolfBinary, fakeWolfBinary(t, wolfHTTPServersEnv, wolfLobbyKeepsJoypadsEnv))
 	script = strings.ReplaceAll(script, "exec /entrypoint.sh", `echo "$WOLF_RENDER_NODE"`)
 	run := func(env ...string) string {
 		cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
@@ -658,85 +715,118 @@ func TestSessionPodStartsWolfThroughRenderNodeWrapper(t *testing.T) {
 	t.Fatal("no wolf container")
 }
 
-// Wolf's HTTP/HTTPS must not listen on the node IP (XERK-1682): Wolf starts
-// only with the loopback shim, copied in from the wolf-agent image.
-func TestSessionPodPreloadsLoopbackShim(t *testing.T) {
-	_, _, _, pod := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/steam.yaml") //nolint:dogsled // only the Pod matters here
-	var agentImage string
-	for _, c := range pod.Spec.Containers {
-		if c.Name == "wolf-agent" {
-			agentImage = c.Image
-		}
-	}
-	var copied bool
-	for _, c := range pod.Spec.InitContainers {
-		if c.Name == wolfLoopbackShimVolume {
-			copied = c.Image == agentImage &&
-				slices.Equal(c.Command, []string{"cp", wolfLoopbackShimImagePath, wolfLoopbackShimPath}) &&
-				slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool {
-					return m.Name == wolfLoopbackShimVolume && m.MountPath == wolfLoopbackShimDir
-				})
-		}
-	}
-	if !copied {
-		t.Errorf("no init container copying the shim from the wolf-agent image: %+v", pod.Spec.InitContainers)
-	}
-	if got := mountsAt(t, &pod.Spec, "wolf")[wolfLoopbackShimDir]; got != wolfLoopbackShimVolume {
-		t.Errorf("wolf %s = %q, want %s", wolfLoopbackShimDir, got, wolfLoopbackShimVolume)
-	}
-	// Read-only, or Wolf could swap the shim for a fresh exec of itself.
-	for _, c := range pod.Spec.Containers {
-		for _, m := range c.VolumeMounts {
-			if m.Name == wolfLoopbackShimVolume && !m.ReadOnly {
-				t.Errorf("%s mounts the shim read-write", c.Name)
+// Wolf's HTTP/HTTPS must not listen on the node IP (XERK-1682): the session
+// pod turns them off, and a User's wolf policy can't turn them back on.
+func TestSessionPodTurnsOffWolfHTTPServers(t *testing.T) {
+	for _, user := range []string{"../../examples/user.yaml", "testdata/user-wolf-http-servers.yaml"} {
+		_, _, _, pod := reconcileFixtures(t, user, "../../examples/steam.yaml")
+		var wolf *corev1.Container
+		for i := range pod.Spec.Containers {
+			if pod.Spec.Containers[i].Name == "wolf" {
+				wolf = &pod.Spec.Containers[i]
 			}
 		}
-	}
-
-	if _, err := exec.LookPath("sh"); err != nil {
-		t.Skip("no sh")
-	}
-	shim := filepath.Join(t.TempDir(), "shim.so")
-	script := strings.ReplaceAll(wolfCommand[2], wolfLoopbackShimPath, shim)
-	script = strings.ReplaceAll(script, "exec /entrypoint.sh", `echo "$LD_PRELOAD"`)
-	run := func(env ...string) (string, error) {
-		cmd := exec.CommandContext(t.Context(), "sh", "-c", script)
-		cmd.Env = env
-		out, err := cmd.Output()
-		return strings.TrimSpace(string(out)), err
-	}
-	if out, err := run(); err == nil {
-		t.Errorf("Wolf started without the shim (LD_PRELOAD=%q)", out)
-	}
-	// An unloadable shim (here empty) is ignored by ld.so, so it must refuse too.
-	if err := os.WriteFile(shim, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := run(); err == nil {
-		t.Errorf("Wolf started with an unloadable shim (LD_PRELOAD=%q)", out)
-	}
-	lib := loadableLib(t)
-	script = strings.ReplaceAll(script, shim, lib)
-	shim = lib
-	if got, err := run(); err != nil || got != shim {
-		t.Errorf("LD_PRELOAD = %q (%v), want %q", got, err, shim)
-	}
-	if got, err := run("LD_PRELOAD=/user.so"); err != nil || got != shim+" /user.so" {
-		t.Errorf("with a User's LD_PRELOAD: LD_PRELOAD = %q (%v), want the shim first", got, err)
+		if wolf == nil {
+			t.Fatal("no wolf container")
+		}
+		var servers []corev1.EnvVar
+		for _, e := range wolf.Env {
+			if e.Name == "WOLF_HTTP_SERVERS" {
+				servers = append(servers, e)
+			}
+		}
+		if want := []corev1.EnvVar{{Name: "WOLF_HTTP_SERVERS", Value: "FALSE"}}; !slices.Equal(servers, want) {
+			t.Errorf("%s: wolf WOLF_HTTP_SERVERS = %+v, want %+v", user, servers, want)
+		}
+		var keeps []corev1.EnvVar
+		for _, e := range wolf.Env {
+			if e.Name == wolfLobbyKeepsJoypadsEnv {
+				keeps = append(keeps, e)
+			}
+		}
+		if want := []corev1.EnvVar{{Name: wolfLobbyKeepsJoypadsEnv, Value: "TRUE"}}; !slices.Equal(keeps, want) {
+			t.Errorf("%s: wolf %s = %+v, want %+v", user, wolfLobbyKeepsJoypadsEnv, keeps, want)
+		}
 	}
 }
 
-// loadableLib returns a shared object ld.so can preload, standing in for the
-// loopback shim in wolfCommand.
-func loadableLib(t *testing.T) string {
-	t.Helper()
-	for _, pattern := range []string{"/lib/*-linux-gnu/libc.so.6", "/usr/lib/*-linux-gnu/libc.so.6", "/lib64/libc.so.6", "/usr/lib64/libc.so.6"} {
-		if m, _ := filepath.Glob(pattern); len(m) > 0 {
-			return m[0]
+// Wolf older than XERK-1946 ignores WOLF_HTTP_SERVERS and would serve HTTP/HTTPS
+// on the node IP: wolfCommand refuses to start it.
+func TestWolfCommandRefusesWolfWithoutHTTPServersSwitch(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, knows := range [][]string{
+		{wolfHTTPServersEnv, wolfLobbyKeepsJoypadsEnv},
+		{wolfHTTPServersEnv},
+		{wolfLobbyKeepsJoypadsEnv},
+		nil,
+	} {
+		script := strings.ReplaceAll(wolfCommand[2], wolfBinary, fakeWolfBinary(t, knows...))
+		script = strings.ReplaceAll(script, "exec /entrypoint.sh", "echo started")
+		out, err := exec.CommandContext(t.Context(), "sh", "-c", script).Output()
+		if started, want := err == nil && strings.TrimSpace(string(out)) == "started", len(knows) == 2; started != want {
+			t.Errorf("Wolf binary knowing %v: started=%v (%v)", knows, started, err)
 		}
 	}
-	t.Skip("no glibc to preload")
-	return ""
+}
+
+func TestContainerExitReasonKeepsLastMessageLine(t *testing.T) {
+	t.Parallel()
+	got := containerExitReason("wolf", &corev1.ContainerStateTerminated{
+		ExitCode: 1, Reason: "Error", Message: "starting\n/wolf/wolf predates WOLF_HTTP_SERVERS\n",
+	})
+	if want := `container wolf exited (code 1, Error): "/wolf/wolf predates WOLF_HTTP_SERVERS"`; got != want {
+		t.Errorf("reason = %q, want %q", got, want)
+	}
+	if got = containerExitReason("steam", &corev1.ContainerStateTerminated{Reason: "Completed"}); got != "container steam exited (code 0, Completed)" {
+		t.Errorf("reason without a message = %q", got)
+	}
+	got = containerExitReason("app", &corev1.ContainerStateTerminated{ExitCode: 2, Reason: "Error", Message: "\x1b[31mboom\r"})
+	if want := `container app exited (code 2, Error): "\x1b[31mboom"`; got != want {
+		t.Errorf("reason = %q, want control characters quoted: %q", got, want)
+	}
+}
+
+// The wolf container keeps its last log lines as its termination message.
+func TestSessionPodWolfKeepsRefusalAsTerminationMessage(t *testing.T) {
+	_, _, _, pod := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/steam.yaml") //nolint:dogsled // only the Pod matters here
+	for _, c := range pod.Spec.Containers {
+		if c.Name == "wolf" {
+			if c.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+				t.Errorf("wolf terminationMessagePolicy = %q", c.TerminationMessagePolicy)
+			}
+			return
+		}
+	}
+	t.Fatal("no wolf container")
+}
+
+// fakeWolfBinary stands in for the Wolf binary, holding the WOLF_HTTP_SERVERS
+// name among other bytes as a build that reads it does.
+func fakeWolfBinary(t *testing.T, knows ...string) string {
+	t.Helper()
+	content := "\x7fELF\x00WOLF_HTTP_PORT\x00" + strings.Join(append(knows, ""), "\x00")
+	p := filepath.Join(t.TempDir(), "wolf")
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestWithWolfHTTPServersOffOverridesPolicy(t *testing.T) {
+	policy := []corev1.EnvVar{
+		{Name: "WOLF_HTTP_SERVERS", Value: "TRUE"},
+		{Name: "WOLF_LOG_LEVEL", Value: "DEBUG"},
+		{Name: "WOLF_HTTP_SERVERS", Value: "yes"},
+	}
+	want := []corev1.EnvVar{
+		{Name: "WOLF_LOG_LEVEL", Value: "DEBUG"},
+		{Name: "WOLF_HTTP_SERVERS", Value: "FALSE"},
+	}
+	if got := withWolfHTTPServersOff(policy); !slices.Equal(got, want) {
+		t.Errorf("env = %+v, want %+v", got, want)
+	}
 }
 
 func TestSessionPodKeepsAppsOwnHome(t *testing.T) {
@@ -919,8 +1009,8 @@ func TestBuildPodRejectsWolfAgentHotplugOverride(t *testing.T) {
 	}
 }
 
-// The operator's volumes hold wolf-agent's token and TLS key, Wolf's API
-// socket and config, and Wolf's preload shim: an App container mounting one
+// The operator's volumes hold wolf-agent's token and TLS key, and Wolf's API
+// socket and config: an App container mounting one
 // by name could drive Wolf or impersonate wolf-agent (XERK-1366).
 func TestBuildPodRejectsAppMountOfOperatorVolume(t *testing.T) {
 	mounts := map[string]corev1.VolumeMount{
@@ -928,7 +1018,7 @@ func TestBuildPodRejectsAppMountOfOperatorVolume(t *testing.T) {
 		"subPath":     {MountPath: "/x", SubPath: "tls.key"},
 		"subPathExpr": {MountPath: "/x", SubPathExpr: "$(POD_NAME)"},
 	}
-	for _, name := range []string{"wolf-agent-token", "wolf-cfg", "wolf-data", wolfLoopbackShimVolume} {
+	for _, name := range []string{"wolf-agent-token", "wolf-cfg", "wolf-data", vrAgentOwnTokenVolume, vrBusVolume} {
 		for kind, mount := range mounts {
 			for _, initCtr := range []bool{false, true} {
 				sc, _, sess, _ := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/steam.yaml")
@@ -1006,6 +1096,13 @@ func TestBuildPodRejectsAppHostDevices(t *testing.T) {
 		},
 		"all, seccomp unset": func(_ *corev1.PodSpec, ctr *corev1.Container) {
 			ctr.SecurityContext = &corev1.SecurityContext{Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"ALL"}}}
+		},
+		// nri-input would treat it as the operator's and skip its seccomp filter.
+		"operator container name": func(_ *corev1.PodSpec, ctr *corev1.Container) {
+			ctr.Name = v1alpha1types.InputBridgeContainerName
+		},
+		"operator relay name": func(_ *corev1.PodSpec, ctr *corev1.Container) {
+			ctr.Name = v1alpha1types.UdevRelayContainerName
 		},
 		// Both expose wolf-agent's /proc/<pid>/root (XERK-1781).
 		"host pid": func(spec *corev1.PodSpec, _ *corev1.Container) { spec.HostPID = true },
@@ -1359,6 +1456,117 @@ func TestExampleAppsMountNoInputDevices(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// App and User specs that collide with what buildPod adds must end the
+// Session with the reason (errInvalidSpec), not reach the API server as an
+// Invalid pod after the launch's wait (XERK-1675).
+func TestBuildPodRejectsCollisionsWithOperatorAdditions(t *testing.T) {
+	tests := map[string]struct {
+		edit func(*v1alpha1types.App, *v1alpha1types.User)
+		want string
+	}{
+		"App volume named like an operator volume": {
+			func(app *v1alpha1types.App, _ *v1alpha1types.User) {
+				app.Spec.Template.Spec.Volumes = append(app.Spec.Template.Spec.Volumes, corev1.Volume{Name: "wolf-runtime", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+			},
+			`two volumes are named "wolf-runtime"`,
+		},
+		"App mount at the runtime dir": {
+			func(app *v1alpha1types.App, _ *v1alpha1types.User) {
+				spec := &app.Spec.Template.Spec
+				spec.Volumes = append(spec.Volumes, corev1.Volume{Name: "x11", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+				spec.Containers[0].VolumeMounts = append(spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "x11", MountPath: "/tmp/.X11-unix/"})
+			},
+			"mounts two volumes at /tmp/.X11-unix",
+		},
+		"App init container mount at the runtime dir": {
+			func(app *v1alpha1types.App, _ *v1alpha1types.User) {
+				spec := &app.Spec.Template.Spec
+				spec.Volumes = append(spec.Volumes, corev1.Volume{Name: "x11", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+				spec.InitContainers = append(spec.InitContainers, corev1.Container{Name: "prep", Image: "busybox", VolumeMounts: []corev1.VolumeMount{
+					{Name: "x11", MountPath: "/x"}, {Name: "x11", MountPath: "/x", SubPath: "y"},
+				}})
+			},
+			`container "prep" mounts two volumes at /x`,
+		},
+		"User wolf policy claims the GPU of an App without spec.gpu": {
+			func(app *v1alpha1types.App, user *v1alpha1types.User) {
+				app.Spec.GPU = nil
+				user.Spec.SidecarPolicies = &v1alpha1types.SidecarPolicies{Wolf: &v1alpha1types.SidecarPolicy{
+					Resources: &corev1.ResourceRequirements{Claims: []corev1.ResourceClaim{{Name: appGPUClaim}}},
+				}}
+			},
+			`container "wolf" claims resource "direwolf-gpu", which the pod does not declare`,
+		},
+	}
+	for name, tc := range tests {
+		sc, _, sess, _ := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/firefox.yaml")
+		// The informers' copies: buildPod reads them back below.
+		user, err := sc.UserInformer.Namespaced(sess.Namespace).Get(sess.Spec.UserReference.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		app, err := sc.AppInformer.Namespaced(sess.Namespace).Get(sess.Spec.GameReference.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tc.edit(app, user)
+		if _, err := sc.buildPod(sess); !errors.Is(err, errInvalidSpec) || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: buildPod err = %v, want errInvalidSpec containing %q", name, err, tc.want)
+		}
+	}
+}
+
+// A label value the API server refuses (a hand-made App's name is not capped
+// at 63 characters) is caught before the pod is sent.
+func TestValidateBuiltPodRejectsInvalidLabelValue(t *testing.T) {
+	err := validateBuiltPod(&corev1.PodSpec{}, map[string]string{"direwolf/app": strings.Repeat("a", 64)})
+	if err == nil || !strings.Contains(err.Error(), "direwolf/app") {
+		t.Errorf("validateBuiltPod = %v, want the label rejected", err)
+	}
+	if err := validateBuiltPod(&corev1.PodSpec{}, map[string]string{"direwolf/app": strings.Repeat("a", 63)}); err != nil {
+		t.Errorf("validateBuiltPod with a 63-character value = %v", err)
+	}
+}
+
+// A Session deleted since the informer's copy was read (e.g. ended by the
+// previous reconcile) is over, not an error to requeue and log (XERK-1675).
+func TestConfirmFreshTreatsDeletedSessionAsEnded(t *testing.T) {
+	sc, _, sess, _ := reconcileFixtures(t, "../../examples/user.yaml", "../../examples/firefox.yaml")
+	if err := sc.SessionClient.Delete(context.Background(), sess.Name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sc.confirmFresh(context.Background(), sess); !errors.Is(err, errSessionEnded) {
+		t.Errorf("confirmFresh of a deleted Session = %v, want errSessionEnded", err)
+	}
+}
+
+// In split mode the Wolf pod gains volumes after buildPod's check; an App
+// volume named like one of them is caught too.
+func TestBuildPodsRejectsCollisionWithSplitVolumes(t *testing.T) {
+	f := newPortsFixture(t)
+	f.sc.AppPodHostDir = testAppPodHostDir
+	sess := podReadySession(f)
+	app, err := f.sc.AppInformer.Namespaced(sess.Namespace).Get(sess.Spec.GameReference.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The informer's copy: buildPods reads it back below.
+	app.Spec.Template.Spec.Volumes = append(app.Spec.Template.Spec.Volumes, corev1.Volume{Name: inputBridgeVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	if _, _, err := f.sc.buildPods(sess, testWolfPodUID); !errors.Is(err, errInvalidSpec) || !strings.Contains(err.Error(), inputBridgeVolume) {
+		t.Errorf("buildPods err = %v, want errInvalidSpec naming %s", err, inputBridgeVolume)
+	}
+}
+
+// Every example User/App pair builds a session pod.
+func TestExamplePairsBuild(t *testing.T) {
+	for _, dir := range []string{"generic_devices", "nvidia_devices", "volume_mounts"} {
+		sc, _, sess, _ := reconcileFixtures(t, "../../examples/"+dir+"/user.yaml", "../../examples/"+dir+"/firefox.yaml")
+		if _, err := sc.buildPod(sess); err != nil {
+			t.Errorf("examples/%s: %v", dir, err)
 		}
 	}
 }

@@ -42,6 +42,10 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.GameReferenceApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("GatewayReference"):
 		return &apiv1alpha1.GatewayReferenceApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("Headset"):
+		return &apiv1alpha1.HeadsetApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("HeadsetSpec"):
+		return &apiv1alpha1.HeadsetSpecApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("Pairing"):
 		return &apiv1alpha1.PairingApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("PairingReference"):
@@ -64,8 +68,12 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1alpha1.SidecarPoliciesApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("SidecarPolicy"):
 		return &apiv1alpha1.SidecarPolicyApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("StateMount"):
+		return &apiv1alpha1.StateMountApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("User"):
 		return &apiv1alpha1.UserApplyConfiguration{}
+	case v1alpha1.SchemeGroupVersion.WithKind("UserLibrary"):
+		return &apiv1alpha1.UserLibraryApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("UserReference"):
 		return &apiv1alpha1.UserReferenceApplyConfiguration{}
 	case v1alpha1.SchemeGroupVersion.WithKind("UserSpec"):

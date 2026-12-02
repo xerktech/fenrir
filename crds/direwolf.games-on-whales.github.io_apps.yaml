@@ -36,6 +36,10 @@ spec:
           metadata:
             type: object
           spec:
+            description: |-
+              AppSpec is an App's spec. vrPort needs requireAppPod: the VR port is a
+              hostPort on the App pod, off the host network; in the host-networked
+              session pod a VR server would listen on the node's own network.
             properties:
               appAssetWebP:
                 description: PNG image of the app
@@ -79,6 +83,45 @@ spec:
               isHDRSupported:
                 description: Whether the app supports HDR
                 type: boolean
+              requireAppPod:
+                description: |-
+                  RequireAppPod refuses Sessions unless the operator runs the App in its
+                  own pod off the host network (--app-pod-host-dir). For an App whose
+                  programs listen on 127.0.0.1 (Battle.net's client and Agent): in the
+                  host-networked session pod that is the node's loopback, open to every
+                  process on the node, and two Sessions on one node collide on fixed ports.
+                type: boolean
+              stateMounts:
+                description: |-
+                  StateMounts are directories kept per User and App: each is the
+                  subdirectory mounts/<name> of the volumeClaimTemplate's PVC, mounted at
+                  /srv/direwolf/state/<name> in every App container. For an App whose
+                  home is shared (the Steam home) but which needs some state of its own,
+                  such as a VR server's pairing keys. The App can't mount that PVC itself:
+                  it holds Wolf's data too. Needs volumeClaimTemplate.
+
+                  The path is fixed, never in a volume (XERK-2713): the runtime follows
+                  links at a mount point, so one in a volume a game writes could put the
+                  User's directory over /etc. The image links its own paths there.
+                items:
+                  description: StateMount is one of an App's per-User directories
+                    (AppSpec.StateMounts).
+                  properties:
+                    name:
+                      description: |-
+                        Name picks the directory, mounts/<name>, on the PVC, and where it is
+                        mounted, /srv/direwolf/state/<name>: renaming one starts it empty.
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                  required:
+                  - name
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               template:
                 description: |-
                   The operator copies this metadata onto the session pod, so a key the API
@@ -9190,6 +9233,14 @@ spec:
                     ''-'', ''_'' or ''.'', starting and ending alphanumeric'
                   rule: '!has(self.metadata) || !has(self.metadata.annotations) ||
                     self.metadata.annotations.all(k, k.indexOf(''/'') <= 253 && k.lowerAscii().matches(r''^([a-z\d]+((-+|[.])[a-z\d]+)*/)?[^\W_]([-\w.]{0,61}[^\W_])?$''))'
+              vrPort:
+                description: |-
+                  VRPort gives each Session one host port, from the operator's
+                  --vr-port-range, for a VR server (WiVRn) in the App pod: TCP and UDP
+                  on the same number, declared as hostPorts on the App's first container
+                  and handed to every App container as DIREWOLF_VR_PORT. A headset dials
+                  it at the node's IP. Needs requireAppPod.
+                type: boolean
               wolfConfig:
                 description: |-
                   Unstructured wolf configuration for app to be merged with the default
@@ -9256,6 +9307,12 @@ spec:
             - isHDRSupported
             - title
             type: object
+            x-kubernetes-validations:
+            - message: vrPort needs requireAppPod
+              rule: '!has(self.vrPort) || !self.vrPort || (has(self.requireAppPod)
+                && self.requireAppPod)'
+            - message: stateMounts needs volumeClaimTemplate
+              rule: '!has(self.stateMounts) || size(self.stateMounts) == 0 || has(self.volumeClaimTemplate)'
         required:
         - spec
         type: object

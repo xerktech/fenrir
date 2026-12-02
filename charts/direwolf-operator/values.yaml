@@ -4,6 +4,73 @@
 global:
   fullnameOverride: direwolf
 
+# WoW addons the Library installs into each listed flavor's Interface/AddOns
+# under <library games path>/battlenet/World of Warcraft, and keeps on their
+# latest release while it runs (sessions never download). Dropping an entry
+# uninstalls it; addons installed by hand are never touched. Sources:
+#   github: the asset glob must match one asset of the latest release, and it
+#     is installed only if it matches GitHub's published SHA256.
+#   url: one fixed https zip (e.g. a CurseForge CDN file), installed only if it
+#     matches the listed sha256; it changes only when this list does.
+#   curseforge: each flavor's latest release of a CurseForge project (its
+#     "Project ID"), installed only if it matches the SHA1 CurseForge publishes.
+#     Retail and forever only. Needs a CurseForge API key in Secret direwolf-curseforge, key
+#     apiKey (read when the Library starts); without it these addons keep what
+#     is installed.
+# Flavors: retail, classic, classic_era, forever (WoW Forever).
+wowAddons: []
+#  - name: ConsolePort
+#    source: {type: github, repo: seblindfors/ConsolePort, asset: "ConsolePort-*.zip"}
+#    flavors: [retail]
+#  - name: TomTom
+#    source: {type: url, url: "https://mediafilez.forgecdn.net/files/<id>/<id>/<file>.zip", sha256: <hex>}
+#    flavors: [retail]
+#  - name: Baganator
+#    source: {type: curseforge, project: 914482}
+#    flavors: [retail, forever]
+
+# The authenticating proxy in front of the Library page (operator) and the
+# pairing page (moonlight-proxy): the headers it names the signed-in user and
+# their groups in. Defaults are Authentik's proxy outpost. Others are in the
+# README's "Adding users" (oauth2-proxy's headers depend on its mode). The
+# proxy must overwrite all three headers on every request, never pass a
+# client's own through: set all three for your proxy, not just userHeader.
+proxyAuth:
+  userHeader: X-Authentik-Username
+  groupsHeader: X-Authentik-Groups
+  groupsSeparator: "|"
+
+# Provisioning (XERK-2537): someone who signs in to the Library with no User
+# gets one, with a Steam home and game library of their own (PVCs
+# direwolf-home-<user> / direwolf-games-<user>), if they are a member of
+# `group` OR listed in `allowedUsers`. Both empty: off. Needs the Library
+# (--library-port). Existing Users are never changed, and nothing is ever
+# deleted: removing someone's data is an admin's call.
+provisioning:
+  group: ""
+  # Usernames, exactly as proxyAuth.userHeader sends them (case counts), for
+  # proxies with no groups. Removing a name stops only new provisioning: a
+  # User already made keeps playing until an admin deletes it and its PVCs.
+  # Each must be at most 40 ASCII letters, digits and inner dashes, and no two
+  # may differ only in case (one User); rendering fails otherwise, as the
+  # operator would refuse to start.
+  allowedUsers: []
+  # The Library page's URL. moonlight-proxy's pairing page links someone
+  # eligible with no User yet here (it cannot create Users: it is internet-facing).
+  libraryURL: ""
+  # Every provisioned User's spec (resources, volumes, sidecarPolicies; no
+  # library), e.g. what a hand-written User sets.
+  userTemplate: {}
+  # The PVCs' storage. Empty storageClassName: the cluster's default class.
+  # A WaitForFirstConsumer class (local-path) leaves them Pending until the
+  # user's Library first starts.
+  home:
+    storageClassName: ""
+    size: 100Gi
+  games:
+    storageClassName: ""
+    size: 1Ti
+
 serviceAccount:
   direwolf_operator:
     forceRename: &operatorName direwolf-operator
@@ -45,6 +112,18 @@ controllers:
           # talos04 is a GPU node; keep in sync with moonlight_proxy's tolerations.
           - --session-tolerations=nvidia.com/gpu=present:NoSchedule
           - --session-port-range=20000-20999
+          # One host port per Session of an App with spec.vrPort (a VR server in the
+          # App pod; needs --app-pod-host-dir), off unless set. Must not overlap
+          # --session-port-range. The headset dials it at the node's IP:
+          #   --vr-port-range=21000-21009
+          # Each Session's App in a user-namespaced pod of its own (XERK-1920), off
+          # unless set. The directory must be on a shared-propagation mount and
+          # belong to this operator alone (it sweeps Sessions it doesn't know):
+          #   --app-pod-host-dir=/var/lib/direwolf/sessions
+          # A uinput wheel for vrPort Apps' WiVRn, made by a privileged helper per
+          # Session (XERK-2852; native VR Sessions get a <session>-wheel pod), off
+          # unless set; needs --app-pod-host-dir:
+          #   --vr-wheel
           # The Library (on-demand Steam + Heroic desktop) is off unless
           # --library-port is set; enabling it needs, with service.library:
           #   --library-port=8080
@@ -52,11 +131,20 @@ controllers:
           #   --library-proxy-secret-file=<file; the proxy sends it in X-Direwolf-Proxy-Secret>
           #   --library-home-pvc=<shared Steam home PVC>
           #   --library-games-pvc=<shared game library PVC>
+          # The VR page (/.direwolf/vr) needs a host of its own (never the
+          # Library's) whose proxy sends a different secret:
+          #   --headsets-proxy-secret-file=<file; that proxy's X-Direwolf-Proxy-Secret>
+          # With it and --vr-port-range, that host serves the page: start and
+          # stop a native VR session and see its address. It caps players at --max-concurrent-sessions
+          # (default 1); keep it equal to moonlight_proxy's.
           # The catalogue (one App per installed game, read from the Library)
           # is off unless a base App is named; each is copied per game and its
           # pod template must run $DIREWOLF_LAUNCH_COMMAND:
           #   --catalogue-steam-app=<base App for Steam games>
           #   --catalogue-heroic-app=<base App for Epic/GOG games>
+          #   --catalogue-nexus-app=<base App for Xodus Nexus (Microsoft Store) games>
+          #   --catalogue-battlenet-app=<base App for Battle.net games: the battlenet
+          #     image, spec.requireAppPod; launch-battlenet reads $BATTLENET_PRODUCT>
           # RomM ROMs (one App per playable ROM, a RetroArch session) are off
           # unless --romm-url is set; the base App is examples/retroarch.yaml,
           # and the token (a RomM client API token with roms.read) is
@@ -93,10 +181,65 @@ controllers:
           # Wolf's process runner no longer keep its ports bound after it dies (XERK-2049).
           # GStreamer no longer tries and blacklists Wolf's C library as a plugin (XERK-1867).
           # A flood of RTSP ANNOUNCEs at a stream no longer crashes Wolf (XERK-2096).
+          # RTSP only serves a stream to its own client's IP, so knowing the pod IP no longer
+          # lets anyone take a stream's video or block its start (XERK-2115).
+          # WOLF_HTTP_SERVERS=FALSE turns off Wolf's Moonlight HTTP/HTTPS and mDNS,
+          # which session pods rely on (XERK-1946): never pin an older image.
+          # Moonlight clients that support it get encrypted RTSP (rtspenc://), so others behind
+          # the client's IP or on the path can't take the stream's setup (XERK-2118).
+          # A stream's producer shutting down while viewers join, leave or switch no longer
+          # crashes Wolf (patched gst-interpipe, XERK-2114).
+          # The API's get-icon serves only real image files, never arbitrary host files such as
+          # keys or /etc/shadow (XERK-2097); a stream ended before it starts no longer leaks its
+          # pipelines (XERK-2111).
+          # Wolf creates its CUDA context on the GPU the pod was given, not on that GPU's index
+          # among all host GPUs (XERK-1391); stopping a live stream's viewers early no longer
+          # hangs them (XERK-2130).
+          # A game's controllers stay plugged in across a /resume (WOLF_LOBBY_KEEPS_JOYPADS,
+          # XERK-2365), which wolfCommand requires.
+          # With WOLF_HTTP_SERVERS=FALSE the WolfUI hotkeys (Ctrl+Alt+Shift+W, START+UP+RB) reach the
+          # game and no longer pull the stream out of its lobby (XERK-2403, XERK-2406).
+          # A resumed client that brings other controllers (another number or type, or fewer)
+          # no longer leaves the kept pads plugged into the game beside them (XERK-2402); virtual
+          # pad threads no longer race (XERK-2412).
+          # A controller plugged or unplugged while its stream joins or leaves a lobby goes to the
+          # right app instead of being left as a ghost pad or missing (XERK-2410); a stream joining
+          # a lobby while it stops no longer gets stuck in it (XERK-2440).
+          # A pad unplugged mid-join leaves the lobby (XERK-2409). The XERK-1740 fix is now built from
+          # upstream gst-wayland-display plus a patch vendored in wolf, not a fork (XERK-2487).
+          # Built on Fedora 44, as upstream is: Ubuntu 25.04 gets no more security updates
+          # (XERK-2494, XERK-2497).
+          # A stream joining the lobby takes the lobby producer's caps, so zero copy no longer kills its
+          # video on CUDA (XERK-2496); fenrir still runs Wolf with zero copy off.
           # Pinned by hand; CI does not set it.
-          WOLF_IMAGE: ghcr.io/xerktech/wolf:xerktech-a1d2a28@sha256:ba5f6c0fc6b899d54ea40f000e8f36f0b52809b052add3a1a981c8e3df8e6c4e
+          WOLF_IMAGE: ghcr.io/xerktech/wolf:xerktech-99e167e@sha256:193fb77330cd92476c14827ddc26c79620601743836e5251f025e79ae074fcf2
           AGENT_IMAGE: ghcr.io/games-on-whales/fenrir/wolf-agent:main
           LIBRARY_IMAGE: ghcr.io/games-on-whales/fenrir/library:main
+          # The wowAddons list below, for the Library (--library-wow-addons).
+          LIBRARY_WOW_ADDONS: '{{ toJson .Values.wowAddons }}'
+          # The proxyAuth and provisioning values above (--library-user-header,
+          # --library-groups-*, --provision-*).
+          LIBRARY_USER_HEADER: '{{ .Values.proxyAuth.userHeader }}'
+          LIBRARY_GROUPS_HEADER: '{{ .Values.proxyAuth.groupsHeader }}'
+          LIBRARY_GROUPS_SEPARATOR: '{{ .Values.proxyAuth.groupsSeparator }}'
+          PROVISION_GROUP: '{{ .Values.provisioning.group }}'
+          PROVISION_ALLOWED_USERS: &allowedUsers >-
+            {{ $users := .Values.provisioning.allowedUsers | default list }}
+            {{- if not (kindIs "slice" $users) }}{{ fail "provisioning.allowedUsers must be a list of usernames" }}{{ end }}
+            {{- /* As v1alpha1.UserNameFor, which lowercases only A-Z (never sprig's
+              lower: it maps the Kelvin sign to k): at most 40 ASCII letters, digits and
+              inner dashes, and no two names one User. The operator exits at start on either. */}}
+            {{- $seen := dict }}
+            {{- range $users }}{{ if or (not (kindIs "string" .)) (gt (len .) 40) (not (regexMatch "^[A-Za-z0-9]([-A-Za-z0-9]*[A-Za-z0-9])?$" .)) }}
+            {{- fail (printf "provisioning.allowedUsers: %v can never be provisioned: a username must be at most 40 letters, digits and inner dashes" .) }}{{ end }}
+            {{- if hasKey $seen (lower .) }}{{ fail (printf "provisioning.allowedUsers: %v and %v are the same User" (get $seen (lower .)) .) }}{{ end }}
+            {{- $_ := set $seen (lower .) . }}{{ end }}
+            {{- join "," $users }}
+          PROVISION_USER_TEMPLATE: '{{ toJson .Values.provisioning.userTemplate }}'
+          PROVISION_HOME_STORAGE_CLASS: '{{ .Values.provisioning.home.storageClassName }}'
+          PROVISION_HOME_SIZE: '{{ .Values.provisioning.home.size }}'
+          PROVISION_GAMES_STORAGE_CLASS: '{{ .Values.provisioning.games.storageClassName }}'
+          PROVISION_GAMES_SIZE: '{{ .Values.provisioning.games.size }}'
           ROMM_TOKEN:
             valueFrom:
               secretKeyRef:
@@ -137,6 +280,12 @@ controllers:
           - --tls-key=/etc/certs/tls.key
           # One GPU: a second user's /launch gets Moonlight's busy error.
           - --max-concurrent-sessions=1
+          # The VR front door (XERK-2808; docs/vr-native-session.md): paired
+          # headsets list and launch VR Apps there. Needs --pin-port (codes are
+          # entered on the pairing page) and the operator's --vr-port-range.
+          # It listens on VR_ADDRESS (the node's IP) only, never a wildcard:
+          #   - --vr-port=<port, reachable from headsets>
+          #   - --vr-pairing-url=<the pairing page's URL, shown with the code>
         image:
           repository: ghcr.io/games-on-whales/fenrir/moonlight-proxy
           tag: main
@@ -147,6 +296,20 @@ controllers:
               fieldRef:
                 fieldPath: metadata.name
           POD_NAMESPACE: "{{ .Release.Namespace }}"
+          # --vr-address: the node's IP, as the pod is hostNetwork.
+          VR_ADDRESS:
+            valueFrom:
+              fieldRef:
+                fieldPath: status.hostIP
+          # The proxyAuth and provisioning values above (--pin-user-header,
+          # --pin-groups-*, --pin-provision-*, --pin-library-url), so the pairing
+          # page can send an eligible person with no User to the Library.
+          PIN_USER_HEADER: '{{ .Values.proxyAuth.userHeader }}'
+          PIN_GROUPS_HEADER: '{{ .Values.proxyAuth.groupsHeader }}'
+          PIN_GROUPS_SEPARATOR: '{{ .Values.proxyAuth.groupsSeparator }}'
+          PIN_PROVISION_GROUP: '{{ .Values.provisioning.group }}'
+          PIN_PROVISION_ALLOWED_USERS: *allowedUsers
+          PIN_LIBRARY_URL: '{{ .Values.provisioning.libraryURL }}'
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -167,12 +330,13 @@ service:
     # Clients reach the proxy on the node IP (hostNetwork), not through this.
     type: ClusterIP
     ports:
+      # moonlight-proxy --port / --secure-port.
       http:
         protocol: TCP
-        port: 47984
+        port: 47989
       https:
         protocol: TCP
-        port: 47989
+        port: 47984
   # The Library page (operator --library-port). The Ingress points here, behind
   # Authentik; the operator adds the pod's own basic-auth password.
   library:
@@ -241,15 +405,16 @@ rbac:
       - apiGroups: [""]
         resources: ["pods"]
         verbs: ["get", "list", "watch"]
-      # The "Close Library" tile deletes the Library pod, and only it: the
-      # proxy is internet-facing, so no patch (a pod's image is mutable).
-      - apiGroups: [""]
-        resources: ["pods"]
-        resourceNames: ["direwolf-library"]
-        verbs: ["delete"]
+      # No pod writes: the proxy is internet-facing. "Close Library" is a
+      # request on the requester's Pairing that the operator acts on.
       - apiGroups: ["direwolf.games-on-whales.github.io"]
         resources: ["pairings", "sessions"]
         verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]
+      # The VR front door records a headset paired by code (XERK-2808). Create
+      # only: the spec is immutable, and revoking is the user's or an admin's.
+      - apiGroups: ["direwolf.games-on-whales.github.io"]
+        resources: ["headsets"]
+        verbs: ["create"]
   bindings:
     direwolf_operator:
       forceRename: *operatorName
@@ -318,7 +483,18 @@ rawResources:
     spec:
       spec:
         secretName: '{{ include "bjw-s.common.lib.chart.names.fullname" $ }}-tls'
-        duration: 8760h # 1y
+        # Clients pin this certificate, so a renewal unpairs them (XERK-2818):
+        # Moonlight pins the whole certificate from pairing (any reissue breaks
+        # it); VR headsets pin its public key (a new key breaks them). Hence a
+        # 50y lifetime, so it is never renewed, and a kept key, so a reissue
+        # forced by a spec change spares the headsets. A deleted Secret still
+        # gets a new key: never delete it. Any spec change here reissues at
+        # once (cert-manager compares it with the last CertificateRequest).
+        # Expiry stays before 2106 for clients with a 32-bit unsigned time_t.
+        # Nothing checks it against the CA, so the CA's renewal is harmless.
+        duration: 438000h # 50y
+        privateKey:
+          rotationPolicy: Never
         issuerRef:
           name: '{{ include "bjw-s.common.lib.chart.names.fullname" $ }}-ca-issuer'
           kind: Issuer

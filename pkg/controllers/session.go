@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/validation"
 	v1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/kubernetes"
@@ -70,13 +71,35 @@ var (
 const streamPollInterval = 15 * time.Second
 
 // wolfAgentTimeout bounds each call to wolf-agent. The session controller has
-// two workers and polls every attached session: without a bound, two hung
-// agents would stall every Session's reconcile.
+// sessionWorkers workers and polls every attached session: without a bound,
+// hung agents would stall every Session's reconcile.
 const wolfAgentTimeout = 10 * time.Second
+
+// wolfAddSessionTimeout bounds the AddSession call, which Wolf can take over
+// wolfAgentTimeout to answer on a CPU-starved node while still completing it
+// (XERK-2116). A retry that lists Wolf's sessions before that add lands would
+// add a second stream under the same client ID.
+const wolfAddSessionTimeout = 30 * time.Second
+
+// sessionWorkers is how many Sessions reconcile at once. An attach on a
+// CPU-starved node makes several wolf-agent calls at up to wolfAgentTimeout
+// each, plus AddSession: over a minute per worker. Each call must keep its
+// full timeout (a shared budget never let a slow node attach, and missed a
+// wedged Wolf), so it takes as many such pods as workers to stall the rest.
+const sessionWorkers = 4
 
 // errSessionEnded is returned by reconcilePod once it has deleted the Session:
 // its pod finished, so there is nothing left to reconcile.
 var errSessionEnded = stderrors.New("session ended")
+
+// errPodNotReady is every cold start's wait, not a failure: Reconcile records
+// it without logging an error, and the pod's readiness event requeues the
+// Session (podNotReadyRecheck is the fallback).
+var errPodNotReady = stderrors.New("pod not ready")
+
+// podNotReadyRecheck requeues a Session waiting for its pod in case its
+// readiness event is missed.
+const podNotReadyRecheck = 5 * time.Second
 
 // errInvalidSpec marks a buildPod error caused by the App or User spec, not by
 // a lookup: every retry fails the same way, so reconcilePod ends the Session.
@@ -107,15 +130,31 @@ type SessionControllerOptions struct {
 	WolfAgentImage string
 	// Host ports session port blocks are allocated from.
 	SessionPortRange PortRange
+	// Host ports VR ports (App spec.vrPort) are allocated from, one per
+	// Session; must not overlap SessionPortRange. Zero: Apps with vrPort
+	// are refused.
+	VRPortRange PortRange
 	// Node labels session pods are pinned to. Session pods use hostNetwork, so
 	// this selects the node whose IP Moonlight clients stream from.
 	SessionNodeSelector map[string]string
 	// Taints of that node session pods tolerate.
 	SessionTolerations []corev1.Toleration
+	// Host directory (absolute) under which each Session's App runs in a
+	// user-namespaced pod of its own (see app_pod.go). Empty: the App runs
+	// in the session pod.
+	AppPodHostDir string
+	// Serve DIREWOLF_WHEEL_SOCKET to vrPort Apps (vr_wheel.go, XERK-2852).
+	// Needs AppPodHostDir.
+	VRWheel bool
 	// How long a session's pod outlives its client's disconnect, so /resume
 	// can re-attach to the still-running game. Zero ends the session on
 	// disconnect.
 	DisconnectGracePeriod time.Duration
+	// The shared library's PVCs (--library-home-pvc, --library-games-pvc).
+	// A session of a User with spec.library mounts that User's claims
+	// wherever its App mounts these. Empty: nothing is switched.
+	LibraryHomePVC  string
+	LibraryGamesPVC string
 }
 
 // Session Controller manages the lifecycle of a streaming session for
@@ -144,6 +183,12 @@ type SessionController struct {
 	PairingClient   v1alpha1client.PairingInterface
 	PairingInformer generic.Informer[*v1alpha1types.Pairing]
 
+	// A VR App's WiVRn is seeded with its User's Headsets; a Session whose
+	// pod was seeded with a deleted one is ended (headset.go). Nil (no
+	// WatchHeadsets): seeded with none.
+	HeadsetClient   v1alpha1client.HeadsetInterface
+	HeadsetInformer generic.Informer[*v1alpha1types.Headset]
+
 	TCPRouteClient gatewayv1alpha2.TCPRouteInterface
 	UDPRouteClient gatewayv1alpha2.UDPRouteInterface
 
@@ -153,9 +198,17 @@ type SessionController struct {
 	Recorder record.EventRecorder
 
 	ports *portAllocator
+	// vrPorts hands out VR ports (spec.vrPort); nil without VRPortRange.
+	vrPorts *portAllocator
+
+	// vrAgentPort is the port VR pods' vr-agent is dialled on: VRAgentPort,
+	// which tests replace with their fake agent's.
+	vrAgentPort int32
 
 	// videoProgress spots attached streams that stopped sending video.
 	videoProgress videoProgress
+	// vrFrameProgress spots native VR games that stopped delivering frames.
+	vrFrameProgress vrFrameProgress
 
 	// runCtx is Run's context, set before any Reconcile: the generic
 	// controller's reconcile callback takes none, and shutdown or leader loss
@@ -165,6 +218,7 @@ type SessionController struct {
 	controller        generic.Controller[*v1alpha1types.Session]
 	podController     generic.Controller[*corev1.Pod]
 	pairingController generic.Controller[*v1alpha1types.Pairing]
+	headsetController generic.Controller[*v1alpha1types.Headset]
 	SessionControllerOptions
 }
 
@@ -199,7 +253,11 @@ func NewSessionController(
 		PairingInformer:          pairingInformer,
 		Recorder:                 recorder,
 		ports:                    newPortAllocator(options.SessionPortRange),
+		vrAgentPort:              VRAgentPort,
 		SessionControllerOptions: options,
+	}
+	if options.VRPortRange != (PortRange{}) {
+		res.vrPorts = newVRPortAllocator(options.VRPortRange)
 	}
 
 	res.controller = generic.NewController(
@@ -207,7 +265,7 @@ func NewSessionController(
 		res.Reconcile,
 		generic.ControllerOptions{
 			Name:    "session-controller",
-			Workers: 2,
+			Workers: sessionWorkers,
 		},
 	)
 
@@ -276,6 +334,15 @@ func (c *SessionController) Run(ctx context.Context) error {
 		}
 	}()
 
+	if c.headsetController != nil {
+		go func() {
+			defer cancel()
+			if err := c.headsetController.Run(sessionCtx); err != nil {
+				klog.Errorf("Failed to run headset controller: %v", err)
+			}
+		}()
+	}
+
 	return c.controller.Run(sessionCtx)
 }
 
@@ -329,9 +396,17 @@ func (c *SessionController) Reconcile(namespace, name string, newObj *v1alpha1ty
 		// ResourceClaims, are garbage collected via owner references; the
 		// port block is ours to free.
 		c.videoProgress.forget(namespace, name)
+		c.vrFrameProgress.forget(namespace, name)
 		return c.releaseUnusedPorts()
 	} else if reason := c.expiredReason(newObj, time.Now()); reason != "" {
-		return c.endSession(ctx, newObj, reason)
+		err := c.endSession(ctx, newObj, reason)
+		if err == nil && newObj.Spec.IsVR() && newObj.Status.DisconnectedAt == nil {
+			// Its pod never became ready (vrUnstartedReason): the VR page
+			// can't show a deleted Session, so tell the App's author. Only
+			// once it is gone: a failed delete may find the pod ready next.
+			c.warnApp(newObj, "VRPodNeverReady", reason)
+		}
+		return err
 	}
 	if reason, err := c.revokedReason(ctx, newObj); err != nil {
 		return err
@@ -341,6 +416,12 @@ func (c *SessionController) Reconcile(namespace, name string, newObj *v1alpha1ty
 	if reason, err := c.unstreamableReason(ctx, newObj); err != nil {
 		return err
 	} else if reason != "" {
+		return c.endSession(ctx, newObj, reason)
+	}
+	if reason, err := c.appGoneReason(ctx, newObj); err != nil {
+		return err
+	} else if reason != "" {
+		c.warnApp(newObj, "AppNotFound", reason)
 		return c.endSession(ctx, newObj, reason)
 	}
 	oldStatus := newObj.Status.DeepCopy()
@@ -405,6 +486,11 @@ func (c *SessionController) Reconcile(namespace, name string, newObj *v1alpha1ty
 	}
 
 	pod, podError := c.reconcilePod(ctx, newObj)
+	if newObj.Spec.IsVR() {
+		// No Wolf stream: the headset's state comes from the vr-agent
+		// sidecar (vr_session.go).
+		return c.finishVRReconcile(ctx, newObj, oldStatus, pod, podError)
+	}
 	switch {
 	case stderrors.Is(podError, errSessionEnded):
 		return nil
@@ -462,7 +548,9 @@ func (c *SessionController) Reconcile(namespace, name string, newObj *v1alpha1ty
 			ObservedGeneration: newObj.Generation,
 		})
 	case streamError != nil:
-		klog.Errorf("Failed to reconcile active streams: %s", streamError)
+		if !stderrors.Is(streamError, errPodNotReady) {
+			klog.Errorf("Failed to reconcile active streams: %s", streamError)
+		}
 		meta.SetStatusCondition(&newObj.Status.Conditions, metav1.Condition{
 			Type:    v1alpha1types.SessionStreamStartedCondition,
 			Status:  metav1.ConditionFalse,
@@ -475,6 +563,10 @@ func (c *SessionController) Reconcile(namespace, name string, newObj *v1alpha1ty
 			Status: metav1.ConditionTrue,
 			Reason: "WaitForPing", //!TOOD: use actual current stream status?
 		})
+	}
+
+	if podError == nil {
+		c.recordAppPodServerKey(ctx, newObj, pod)
 	}
 
 	// Set the new status, if it is changed
@@ -506,7 +598,12 @@ func (c *SessionController) Reconcile(namespace, name string, newObj *v1alpha1ty
 	// the status stopped changing, until the unstarted-session reaper
 	// deleted it and Moonlight timed out. Return the error so the workqueue
 	// requeues with backoff and the stream is started as soon as the agent
-	// is reachable.
+	// is reachable. A pod not yet ready is requeued without one: it is no
+	// error, and its backoff logged one every few milliseconds.
+	if stderrors.Is(streamError, errPodNotReady) {
+		c.controller.EnqueueAfter(namespace, name, podNotReadyRecheck)
+		return nil
+	}
 	return streamError
 }
 
@@ -774,6 +871,11 @@ func (c *SessionController) writeStatus(ctx context.Context, session *v1alpha1ty
 // write already superseded) would leave Wolf and the recorded status apart.
 func (c *SessionController) confirmFresh(ctx context.Context, session *v1alpha1types.Session) error {
 	live, err := c.SessionClient.Get(ctx, session.Name, metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		// Deleted since the informer's copy was read (e.g. ended by an
+		// earlier reconcile): nothing left to do, nothing to requeue.
+		return fmt.Errorf("%w: %s/%s is gone", errSessionEnded, session.Namespace, session.Name)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to get session %s/%s: %w", session.Namespace, session.Name, err)
 	}
@@ -796,6 +898,12 @@ func (c *SessionController) expiredReason(session *v1alpha1types.Session, now ti
 		}
 		return ""
 	}
+	if session.Spec.IsVR() {
+		// No Wolf session ever: its headset wait starts when the pod is
+		// ready (disconnectedAt, above). Only a pod that never gets there
+		// (no GPU, a failing image pull) is reaped here.
+		return vrUnstartedReason(session, now)
+	}
 	if meta.FindStatusCondition(session.Status.Conditions, legacyDeploymentCondition) != nil &&
 		meta.FindStatusCondition(session.Status.Conditions, podCreatedCondition) == nil {
 		// Its game runs in a Deployment's pod, which this operator neither
@@ -815,25 +923,66 @@ func (c *SessionController) expiredReason(session *v1alpha1types.Session, now ti
 // /resume from a usable address may still save the game; the pod is looked
 // up live, as PodCreated can be False or missing while one runs.
 func (c *SessionController) unstreamableReason(ctx context.Context, session *v1alpha1types.Session) (string, error) {
+	if session.Spec.IsVR() {
+		return "", nil // no Moonlight client to stream to
+	}
 	_, ipErr := streamClientIP(session)
 	if ipErr == nil {
 		return "", nil
 	}
+	if hasPod, err := c.hasOwnPod(ctx, session); err != nil || hasPod {
+		return "", err
+	}
+	return ipErr.Error(), nil
+}
+
+// hasOwnPod reports whether session's pod exists, looked up live on a cache
+// miss, as PodCreated can be False or missing while one runs.
+func (c *SessionController) hasOwnPod(ctx context.Context, session *v1alpha1types.Session) (bool, error) {
 	// An earlier same-named Session's pod is not this one's game.
 	podName := c.podName(session)
 	pod, err := c.podController.Informer().Namespaced(session.Namespace).Get(podName)
 	if err == nil && metav1.IsControlledBy(pod, session) {
-		return "", nil
+		return true, nil
 	} else if err != nil && !errors.IsNotFound(err) {
-		return "", fmt.Errorf("failed to get pod %s/%s: %w", session.Namespace, podName, err)
+		return false, fmt.Errorf("failed to get pod %s/%s: %w", session.Namespace, podName, err)
 	}
 	pod, err = c.K8sClient.CoreV1().Pods(session.Namespace).Get(ctx, podName, metav1.GetOptions{})
 	if err == nil && metav1.IsControlledBy(pod, session) {
-		return "", nil
+		return true, nil
 	} else if err != nil && !errors.IsNotFound(err) {
-		return "", fmt.Errorf("failed to get pod %s/%s: %w", session.Namespace, podName, err)
+		return false, fmt.Errorf("failed to get pod %s/%s: %w", session.Namespace, podName, err)
 	}
-	return ipErr.Error(), nil
+	return false, nil
+}
+
+// appGoneReason says why session must end before it gets a pod because its
+// App does not exist (deleted, or misnamed in a hand-made Session), or "" if
+// it must not. Building the pod needs the App, so without this the Session
+// retries until the unstarted reaper (XERK-2191). A Session with a pod is
+// kept: its game runs without the App, which may only be being replaced.
+func (c *SessionController) appGoneReason(ctx context.Context, session *v1alpha1types.Session) (string, error) {
+	name := session.Spec.GameReference.Name
+	_, err := c.AppInformer.Namespaced(session.Namespace).Get(name)
+	if err == nil {
+		return "", nil
+	} else if !errors.IsNotFound(err) {
+		return "", fmt.Errorf("failed to get app %s/%s: %w", session.Namespace, name, err)
+	}
+	if hasPod, podErr := c.hasOwnPod(ctx, session); podErr != nil || hasPod {
+		return "", podErr
+	}
+	// The App and Session watches are separate streams, so a Session can
+	// reach our cache before its App does: ask the API server.
+	_, err = c.AppClient.Get(ctx, name, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		return "", nil
+	case errors.IsNotFound(err):
+		return fmt.Sprintf("its app %s does not exist", name), nil
+	default:
+		return "", fmt.Errorf("failed to get app %s/%s: %w", session.Namespace, name, err)
+	}
 }
 
 // reconcilePod ensures the session's pod exists and returns it. The pod runs
@@ -841,6 +990,22 @@ func (c *SessionController) unstreamableReason(ctx context.Context, session *v1a
 // finished (a container exited, or it was deleted), the Session is deleted and
 // errSessionEnded returned.
 func (c *SessionController) reconcilePod(ctx context.Context, session *v1alpha1types.Session) (*corev1.Pod, error) {
+	pod, err := c.reconcileSessionPod(ctx, session)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.reconcileAppPod(ctx, session, pod); err != nil {
+		return nil, err
+	}
+	if err := c.reconcileWheelPod(ctx, session, pod); err != nil {
+		return nil, err
+	}
+	return pod, nil
+}
+
+// reconcileSessionPod creates or checks the session's pod: with
+// AppPodHostDir, its Wolf pod (see reconcileAppPod for the App's).
+func (c *SessionController) reconcileSessionPod(ctx context.Context, session *v1alpha1types.Session) (*corev1.Pod, error) {
 	if !meta.IsStatusConditionPresentAndEqual(session.Status.Conditions, "PortsAllocated", metav1.ConditionTrue) {
 		return nil, stderrors.New("waiting for PortsAllocated")
 	}
@@ -864,7 +1029,7 @@ func (c *SessionController) reconcilePod(ctx context.Context, session *v1alpha1t
 		return c.checkPod(ctx, session, live)
 	}
 
-	pod, err := c.buildPod(session)
+	pod, _, err := c.buildPods(session, "")
 	switch {
 	case stderrors.Is(err, errInvalidSpec):
 		// Like an Invalid pod create below: end the Session now rather than
@@ -886,7 +1051,11 @@ func (c *SessionController) reconcilePod(ctx context.Context, session *v1alpha1t
 		return nil, err
 	}
 	// Before the pod, which mounts it.
-	if tokenErr := c.reconcileAgentToken(ctx, session); tokenErr != nil {
+	tokenSecret := agentTokenSecretName(session.Name)
+	if session.Spec.IsVR() {
+		tokenSecret = vrAgentTokenSecretName(session.Name)
+	}
+	if tokenErr := c.reconcileTokenSecret(ctx, session, tokenSecret); tokenErr != nil {
 		return nil, tokenErr
 	}
 	// Before the pod, which references it by name.
@@ -969,6 +1138,17 @@ func (c *SessionController) warnApp(session *v1alpha1types.Session, reason, mess
 // session. Nothing restarts a container of a restartPolicy Never pod, so one
 // exited container (the game quitting, or a sidecar crashing) ends it.
 func (c *SessionController) checkPod(ctx context.Context, session *v1alpha1types.Session, pod *corev1.Pod) (*corev1.Pod, error) {
+	// A VR pod has no port block, only the VR port vrPortMoved checks.
+	return c.checkSessionPod(ctx, session, pod, !session.Spec.IsVR())
+}
+
+// checkPodContainers is checkPod for a split Session's App pod, which serves
+// no ports.
+func (c *SessionController) checkPodContainers(ctx context.Context, session *v1alpha1types.Session, pod *corev1.Pod) (*corev1.Pod, error) {
+	return c.checkSessionPod(ctx, session, pod, false)
+}
+
+func (c *SessionController) checkSessionPod(ctx context.Context, session *v1alpha1types.Session, pod *corev1.Pod, servesPorts bool) (*corev1.Pod, error) {
 	if !metav1.IsControlledBy(pod, session) {
 		// Left over from an earlier Session of the same name; garbage
 		// collection removes it.
@@ -976,26 +1156,74 @@ func (c *SessionController) checkPod(ctx context.Context, session *v1alpha1types
 	}
 	switch {
 	case pod.DeletionTimestamp != nil:
-		return nil, c.endSessionErr(ctx, session, "its pod is being deleted")
+		return nil, c.endSessionErr(ctx, session, "its pod "+pod.Name+" is being deleted")
 	case pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed:
-		return nil, c.endSessionErr(ctx, session, fmt.Sprintf("its pod %s", pod.Status.Phase))
-	case pod.Annotations[portBlockAnnotation] != strconv.Itoa(int(session.Status.Ports.HTTP)):
+		return nil, c.endSessionErr(ctx, session, fmt.Sprintf("its pod %s %s", pod.Name, pod.Status.Phase))
+	case servesPorts && pod.Annotations[portBlockAnnotation] != strconv.Itoa(int(session.Status.Ports.HTTP)):
 		// Its block was re-allocated (e.g. lost across an operator restart),
 		// so the pod no longer serves the ports the session advertises.
 		return nil, c.endSessionErr(ctx, session, fmt.Sprintf("its pod is on port block %s, not %d", pod.Annotations[portBlockAnnotation], session.Status.Ports.HTTP))
+	case vrPortMoved(pod, session):
+		// Likewise for the App pod's VR port.
+		return nil, c.endSessionErr(ctx, session, fmt.Sprintf("its pod %s is on VR port %s, not %d", pod.Name, pod.Annotations[vrPortAnnotation], session.Status.Ports.VR))
 	}
-	for _, cs := range pod.Status.ContainerStatuses {
-		if t := cs.State.Terminated; t != nil {
-			return nil, c.endSessionErr(ctx, session, fmt.Sprintf("container %s exited (code %d, %s)", cs.Name, t.ExitCode, t.Reason))
-		}
+	if reason, err := c.headsetRevokedReason(ctx, pod); err != nil {
+		return nil, err
+	} else if reason != "" {
+		return nil, c.endSessionErr(ctx, session, reason)
+	}
+	if reason := podExitReason(pod); reason != "" {
+		return nil, c.endSessionErr(ctx, session, reason)
 	}
 	return pod, nil
+}
+
+// podExitReason is containerExitReason for the pod's container that exited
+// first, or "" while none has: when Wolf dies the game exits after it, and the
+// game's exit says nothing of why. finishedAt has whole seconds, so on a tie
+// an operator sidecar (Wolf, wolf-agent, pulseaudio) wins over the App's
+// containers, whose exit usually follows a sidecar's; an unknown finishedAt
+// (zero) loses to every known one.
+func podExitReason(pod *corev1.Pod) string {
+	var first *corev1.ContainerStatus
+	for i, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Terminated != nil && (first == nil || exitedBefore(&cs, first)) {
+			first = &pod.Status.ContainerStatuses[i]
+		}
+	}
+	if first == nil {
+		return ""
+	}
+	return containerExitReason(first.Name, first.State.Terminated)
+}
+
+// exitedBefore orders terminated containers for podExitReason.
+func exitedBefore(a, b *corev1.ContainerStatus) bool {
+	at, bt := a.State.Terminated.FinishedAt, b.State.Terminated.FinishedAt
+	if at.IsZero() != bt.IsZero() {
+		return bt.IsZero()
+	}
+	if !at.Equal(&bt) {
+		return at.Before(&bt)
+	}
+	return operatorSidecar(a.Name) && !operatorSidecar(b.Name)
+}
+
+func operatorSidecar(name string) bool {
+	switch name {
+	case v1alpha1types.WolfContainerName, v1alpha1types.WolfAgentContainerName, v1alpha1types.PulseAudioContainerName:
+		return true
+	}
+	return false
 }
 
 // endSession deletes the Session, which garbage-collects its pod (and the
 // pod's generated ResourceClaims) and frees its port block.
 func (c *SessionController) endSession(ctx context.Context, session *v1alpha1types.Session, reason string) error {
 	klog.Infof("Ending session %s/%s: %s", session.Namespace, session.Name, reason)
+	if err := c.killAppPodIfBridgeDied(ctx, session); err != nil {
+		return err
+	}
 	// reason was decided from session as read. If it has changed since (an
 	// attach or /resume landing, possibly not yet in our cache), the delete
 	// conflicts and the requeue decides again on the newer object.
@@ -1008,6 +1236,18 @@ func (c *SessionController) endSession(ctx context.Context, session *v1alpha1typ
 		return fmt.Errorf("failed to delete session %s/%s: %w", session.Namespace, session.Name, err)
 	}
 	return nil
+}
+
+// containerExitReason says why a container's exit ends its session, with the
+// last line of its termination message: the pod, and its logs, go with the
+// session (e.g. wolfCommand's refusal of an old Wolf).
+func containerExitReason(name string, t *corev1.ContainerStateTerminated) string {
+	reason := fmt.Sprintf("container %s exited (code %d, %s)", name, t.ExitCode, t.Reason)
+	if msg := strings.TrimSpace(t.Message); msg != "" {
+		// Quoted: it is the container's own output (colour codes, \r).
+		reason += ": " + strconv.Quote(msg[strings.LastIndex(msg, "\n")+1:])
+	}
+	return reason
 }
 
 // endSessionErr is endSession for reconcile steps: errSessionEnded once the
@@ -1031,6 +1271,18 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 	if err != nil {
 		return nil, fmt.Errorf("failed to get app: %w", err)
 	}
+	vr := session.Spec.IsVR()
+	if vr && !app.Spec.VRPort {
+		return nil, invalidSpec(fmt.Errorf("app %s sets no vrPort, which a VR-mode Session needs", app.Name))
+	}
+	// A VR pod is always user-namespaced and off the host network
+	// (buildVRPod), with or without the split App pod.
+	if app.Spec.RequireAppPod && c.AppPodHostDir == "" && !vr {
+		return nil, invalidSpec(fmt.Errorf("app %s sets requireAppPod, but the operator runs without --app-pod-host-dir", app.Name))
+	}
+	if vrErr := c.checkVRPort(app, session); vrErr != nil {
+		return nil, invalidSpec(vrErr)
+	}
 	wolfConfigSeed, err := wolfConfigSeed()
 	if err != nil {
 		return nil, err
@@ -1052,8 +1304,12 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 		"WOLF_SOCKET_PATH":       "/etc/wolf/wolf.sock",
 		// A stream's pipeline starts on its own producer, then switches to
 		// the lobby's (lobbyBufferCaps). With zero copy their caps differ
-		// (DMABuf/CUDAMemory vs system memory) and on VA every second
-		// switch fails to renegotiate, killing the stream's video.
+		// (DMABuf/CUDAMemory vs system memory), and a Wolf image whose
+		// gst-interpipe lacks the XERK-2496 patch keeps the old caps: the
+		// stream's video dies on every switch on CUDA ("Input buffer is not
+		// CUDA") and on every second switch on VA. Even where the switch
+		// renegotiates, the lobby still produces system memory, so zero
+		// copy saves no copy until lobbyBufferCaps match Wolf's own.
 		"WOLF_USE_ZERO_COPY": "FALSE",
 		// "WOLF_CFG_FILE":          "/etc/wolf/cfg/config.toml", // no longer needed
 		// "WOLF_PRIVATE_CERT_FILE": "/mnt/data/wolf/cfg/cert.pem",
@@ -1105,6 +1361,14 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 	if err := addAppGPUClaim(&podToCreate.Spec, app, session); err != nil {
 		return nil, invalidSpec(err)
 	}
+	if err := c.useUserLibrary(&podToCreate.Spec, user, app); err != nil {
+		return nil, invalidSpec(err)
+	}
+	if open, err := c.libraryOpenOn(session.Namespace, &podToCreate.Spec); err != nil {
+		return nil, err
+	} else if open != "" {
+		return nil, invalidSpec(stderrors.New(open))
+	}
 	// Before the operator's own containers are added: only the App's are
 	// stripped.
 	for i := range podToCreate.Spec.InitContainers {
@@ -1121,6 +1385,34 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 	}
 	if err := validateNoUserHostPathMounts(&podToCreate.Spec, user.Spec.Volumes); err != nil {
 		return nil, invalidSpec(err)
+	}
+	// Before the operator's own containers are added: only the App's get it.
+	var vrPort int32
+	if app.Spec.VRPort {
+		vrPort = session.Status.Ports.VR
+	}
+	withVRPort(&podToCreate.Spec, vrPort)
+	var headsetNames string
+	if vrPort != 0 {
+		headsets, err := c.userHeadsets(session.Namespace, user.Name)
+		if err != nil {
+			return nil, err
+		}
+		// WiVRn pairs by PIN on an empty list, and the game can too: the
+		// image refuses one, so say why here (XERK-2811).
+		if len(headsets) == 0 && c.HeadsetClient != nil {
+			// The Headset watch can lag: one the front door made just
+			// before this launch must count.
+			if headsets, err = c.liveUserHeadsets(session.Namespace, user.Name); err != nil {
+				return nil, err
+			}
+		}
+		if len(headsets) == 0 {
+			return nil, invalidSpec(fmt.Errorf("user %s has no paired VR headset; pair one through the VR front door", user.Name))
+		}
+		if headsetNames, err = withVRHeadsets(&podToCreate.Spec, headsets); err != nil {
+			return nil, err
+		}
 	}
 
 	if podToCreate.Labels == nil {
@@ -1171,6 +1463,19 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 				SubPath:   fmt.Sprintf("state/%s", app.Name),
 			},
 		)
+		// spec.stateMounts: per-User directories on the same PVC, outside
+		// state/ so a game whose home is state/<app> can't plant a link in
+		// their place, mounted under stateMountsRoot. A mount at, above or
+		// under that root is refused by validateBuiltPod.
+		for _, m := range app.Spec.StateMounts {
+			podToCreate.Spec.Containers[i].VolumeMounts = append(podToCreate.Spec.Containers[i].VolumeMounts,
+				corev1.VolumeMount{
+					Name:      "wolf-data",
+					MountPath: path.Join(stateMountsRoot, m.Name),
+					SubPath:   path.Join(stateMountsDir, m.Name),
+				},
+			)
+		}
 
 		podToCreate.Spec.Containers[i].Env = append(podToCreate.Spec.Containers[i].Env, []corev1.EnvVar{
 			// Standard GOW envars
@@ -1193,12 +1498,16 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 			{Name: "LD_LIBRARY_PATH", Value: "/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/lib"},
 			{Name: "GST_VAAPI_ALL_DRIVERS", Value: "1"},
 			{Name: "GST_DEBUG", Value: "2"},
-
-			// Gamescape envar injection. Ham-handed. Why not.
-			{Name: "GAMESCOPE_WIDTH", Value: strconv.Itoa(session.Spec.Config.VideoWidth)},
-			{Name: "GAMESCOPE_HEIGHT", Value: strconv.Itoa(session.Spec.Config.VideoHeight)},
-			{Name: "GAMESCOPE_REFRESH", Value: strconv.Itoa(session.Spec.Config.VideoRefreshRate)},
 		}...)
+		if !vr {
+			// Gamescape envar injection. Ham-handed. Why not. A VR Session
+			// has no client mode: zeros would set GoW's sway output to 0x0.
+			podToCreate.Spec.Containers[i].Env = append(podToCreate.Spec.Containers[i].Env, []corev1.EnvVar{
+				{Name: "GAMESCOPE_WIDTH", Value: strconv.Itoa(session.Spec.Config.VideoWidth)},
+				{Name: "GAMESCOPE_HEIGHT", Value: strconv.Itoa(session.Spec.Config.VideoHeight)},
+				{Name: "GAMESCOPE_REFRESH", Value: strconv.Itoa(session.Spec.Config.VideoRefreshRate)},
+			}...)
+		}
 
 		// Validate the main app container's resources against the user's policy.
 		validatedResources, err := validateAppResources(podToCreate.Spec.Containers[i].Resources, user.Spec.Resources)
@@ -1217,7 +1526,6 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 			Command: []string{
 				"sh", "-c", `
 				mkdir -p /mnt/data/wolf/cfg
-				cp /certs/* /mnt/data/wolf/cfg/
 ` + wolfConfigSeedScript + `				chown 1000:1000 /mnt/data/wolf
 				chmod 777 /mnt/data/wolf
 				chown -R 1000:1000 /mnt/data/wolf/cfg
@@ -1259,18 +1567,6 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 				// 	MountPath: "/cfg",
 				// },
 			},
-		},
-	)
-
-	// Hands Wolf the loopback shim (see wolfCommand) from the wolf-agent
-	// image: Wolf's image is upstream's.
-	podToCreate.Spec.InitContainers = append(podToCreate.Spec.InitContainers,
-		corev1.Container{
-			Name:            v1alpha1types.LoopbackShimContainerName,
-			Image:           c.WolfAgentImage,
-			ImagePullPolicy: corev1.PullAlways,
-			Command:         []string{"cp", wolfLoopbackShimImagePath, wolfLoopbackShimPath},
-			VolumeMounts:    []corev1.VolumeMount{{Name: wolfLoopbackShimVolume, MountPath: wolfLoopbackShimDir}},
 		},
 	)
 
@@ -1361,6 +1657,20 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 			if policies.Wolf.HostIPC != nil && *policies.Wolf.HostIPC {
 				podHostIPC = true
 			}
+		}
+	}
+
+	// wolf-agent runs as root (Wolf's socket and the token Secret are root's)
+	// on the node's network namespace, so by default it keeps only MKNOD, for
+	// the hotplugged controllers (XERK-2143). Reading the node's conntrack
+	// table and its root-owned files needs no capability.
+	if wolfAgentSecurityContext == nil {
+		wolfAgentSecurityContext = &corev1.SecurityContext{
+			AllowPrivilegeEscalation: new(false),
+			Capabilities: &corev1.Capabilities{
+				Drop: []corev1.Capability{"ALL"},
+				Add:  []corev1.Capability{"MKNOD"},
+			},
 		}
 	}
 
@@ -1529,7 +1839,9 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 			Name:    v1alpha1types.WolfContainerName,
 			Image:   WOLF_IMAGE,
 			Command: wolfCommand,
-			Env:     append(wolfEnvVarsSlice, wolfEnv...),
+			// Keeps wolfCommand's refusal of an old Wolf once the pod is gone.
+			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
+			Env:                      withWolfLobbyKeepsJoypads(withWolfHTTPServersOff(append(wolfEnvVarsSlice, wolfEnv...))),
 			// Declared so they become hostPorts; see HostNetwork above.
 			Ports: []corev1.ContainerPort{
 				{Name: "http", ContainerPort: ports.HTTP, Protocol: corev1.ProtocolTCP},
@@ -1553,11 +1865,6 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 				{
 					Name:      "wolf-data",
 					MountPath: "/mnt/data/wolf",
-				},
-				{
-					Name:      wolfLoopbackShimVolume,
-					MountPath: wolfLoopbackShimDir,
-					ReadOnly:  true,
 				},
 				// {
 				// 	Name:      "dev-input",
@@ -1625,10 +1932,6 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 			VolumeSource: wolfDataVolumeSource,
 		},
 		corev1.Volume{
-			Name:         wolfLoopbackShimVolume,
-			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
-		},
-		corev1.Volume{
 			Name:         hotplugDevVolume,
 			VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
 		},
@@ -1688,6 +1991,13 @@ func (c *SessionController) buildPod(session *v1alpha1types.Session) (*corev1.Po
 		annotations = map[string]string{}
 	}
 	annotations[portBlockAnnotation] = strconv.Itoa(int(session.Status.Ports.HTTP))
+	if vrPort != 0 {
+		annotations[vrPortAnnotation] = strconv.Itoa(int(vrPort))
+		annotations[vrHeadsetsAnnotation] = headsetNames
+	}
+	if err := validateBuiltPod(&podToCreate.Spec, podToCreate.Labels); err != nil {
+		return nil, invalidSpec(err)
+	}
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        c.podName(session),
@@ -2007,7 +2317,7 @@ const udevControlPath = "/run/udev/control"
 
 // operatorVolumes are the pod volumes buildPod adds. Their contents are the
 // operator's sidecars' alone: wolf-agent's bearer token and TLS key, Wolf's API
-// socket and config, Wolf's preload shim. An App container mounting one by
+// socket and config. An App container mounting one by
 // name could drive Wolf or impersonate wolf-agent to the operator, so
 // validateNoOperatorVolumeMounts rejects it. The operator mounts the ones the
 // App needs (wolf-runtime, its wolf-data subPath, hotplug) itself.
@@ -2015,10 +2325,15 @@ var operatorVolumes = []string{
 	"wolf-cfg",
 	"wolf-runtime",
 	"wolf-data",
-	wolfLoopbackShimVolume,
 	hotplugDevVolume,
 	hotplugUdevVolume,
 	"wolf-agent-token",
+	inputBridgeVolume,
+	appPodSessionsVolume,
+	udevEventsVolume,
+	vrBusVolume,
+	vrAgentOwnTokenVolume,
+	wheelVolume,
 }
 
 // validateNoOperatorVolumeMounts rejects App template containers (init too)
@@ -2049,6 +2364,56 @@ func validateNoUserHostPathMounts(spec *corev1.PodSpec, userVolumes []corev1.Vol
 		}
 		return nil
 	})
+}
+
+// validateBuiltPod catches what an App or User spec can make collide with the
+// operator's own additions, which the API server would reject as Invalid only
+// after a launch's wait: a volume name the operator also uses (a template
+// volume named "wolf-runtime"; validateAppConfinement reserves container
+// names), two mounts at one path in a container (an App mounting
+// /tmp/.X11-unix), a container claiming a resource the pod doesn't declare (a
+// User's wolf policy claiming direwolf-gpu for an App without spec.gpu), or a
+// label value the API server refuses (an App name over 63 characters).
+func validateBuiltPod(spec *corev1.PodSpec, podLabels map[string]string) error {
+	for k, v := range podLabels {
+		if errs := validation.IsValidLabelValue(v); len(errs) > 0 {
+			return fmt.Errorf("validation failed: pod label %s=%q: %s", k, v, strings.Join(errs, "; "))
+		}
+	}
+	claims := sets.New[string]()
+	for _, c := range spec.ResourceClaims {
+		claims.Insert(c.Name)
+	}
+	for _, ctrs := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
+		for _, ctr := range ctrs {
+			paths := sets.New[string]()
+			for _, m := range ctr.VolumeMounts {
+				// Cleaned: the API server compares exact strings, so it
+				// would let "/tmp/.X11-unix/" shadow the operator's mount.
+				p := path.Clean(m.MountPath)
+				if paths.Has(p) {
+					return fmt.Errorf("validation failed: container %q mounts two volumes at %s (the operator's own mounts count)", ctr.Name, p)
+				}
+				paths.Insert(p)
+			}
+			if err := validateStateMountsRoot(&ctr); err != nil {
+				return err
+			}
+			for _, c := range ctr.Resources.Claims {
+				if !claims.Has(c.Name) {
+					return fmt.Errorf("validation failed: container %q claims resource %q, which the pod does not declare (an App without spec.gpu gets no %q claim)", ctr.Name, c.Name, appGPUClaim)
+				}
+			}
+		}
+	}
+	volumes := sets.New[string]()
+	for _, v := range spec.Volumes {
+		if volumes.Has(v.Name) {
+			return fmt.Errorf("validation failed: two volumes are named %q; the operator adds its own", v.Name)
+		}
+		volumes.Insert(v.Name)
+	}
+	return nil
 }
 
 // forEachAppVolumeRef calls fn with the name of every volume an App template
@@ -2109,6 +2474,12 @@ func validateAppConfinement(spec *corev1.PodSpec) error {
 	}
 	for _, ctrs := range [][]corev1.Container{spec.InitContainers, spec.Containers} {
 		for _, ctr := range ctrs {
+			// cmd/nri-input tells the App's containers from the operator's by
+			// name alone: one named like a sidecar the operator doesn't add
+			// to this pod would skip the node's seccomp filter.
+			if slices.Contains(operatorContainerNames, ctr.Name) {
+				return fmt.Errorf("validation failed: container %q in the App template has a name reserved for the operator", ctr.Name)
+			}
 			if sc := ctr.SecurityContext; sc != nil && sc.Privileged != nil && *sc.Privileged {
 				return fmt.Errorf("validation failed: container %q in the App template is privileged", ctr.Name)
 			}
@@ -2119,6 +2490,16 @@ func validateAppConfinement(spec *corev1.PodSpec) error {
 		}
 	}
 	return nil
+}
+
+// operatorContainerNames are the names of every container the operator adds
+// to a session's pods (pkg/api/v1alpha1/containers.go).
+var operatorContainerNames = []string{
+	v1alpha1types.WolfContainerName, v1alpha1types.WolfAgentContainerName,
+	v1alpha1types.PulseAudioContainerName, v1alpha1types.InitContainerName,
+	v1alpha1types.SteamRelinkContainerName, v1alpha1types.InputBridgeContainerName,
+	v1alpha1types.UdevRelayContainerName, v1alpha1types.VRAgentContainerName,
+	v1alpha1types.WheelWaitContainerName,
 }
 
 // defaultProfileHoleCapability returns the first added capability with which
@@ -2218,14 +2599,6 @@ func withHotplugMounts(mounts []corev1.VolumeMount) []corev1.VolumeMount {
 	)
 }
 
-const (
-	wolfLoopbackShimVolume = "wolf-loopback-shim"
-	// Where cmd/wolf-agent/Dockerfile puts the shim in the wolf-agent image.
-	wolfLoopbackShimImagePath = "/app/lib/libwolf_loopback.so"
-	wolfLoopbackShimDir       = "/opt/direwolf"
-	wolfLoopbackShimPath      = wolfLoopbackShimDir + "/libwolf_loopback.so"
-)
-
 // wolfCommand starts Wolf through the GOW image's own /entrypoint.sh, first
 // pointing WOLF_RENDER_NODE at the render node the session's GPU claim put in
 // the container. Wolf otherwise defaults to /dev/dri/renderD128, but a DRA
@@ -2237,22 +2610,24 @@ const (
 // (wolfConfig.runtimeVariables.renderNode) or a User's wolf policy that does
 // exist in the container is kept.
 //
-// It also preloads the loopback shim (cmd/wolf-agent/shim), which binds Wolf's
-// Moonlight HTTP/HTTPS servers to 127.0.0.1 instead of 0.0.0.0 (XERK-1682) and
-// closes every connection they accept (XERK-1737): the pod is host-networked,
-// node loopback is shared by every host-networked pod, and Wolf's HTTPS takes
-// any client cert naming an issuer it doesn't have as a paired client. Nothing
-// uses either server: the
-// operator drives Wolf through wolf-agent and its socket. Wolf refuses to
-// start without the shim rather than run exposed; a User's LD_PRELOAD is kept
-// after it.
-// ld.so skips a preload it can't load with only a warning, so the check
-// loads it, not just looks for it.
-var wolfCommand = []string{"/bin/sh", "-c", `if [ ! -f ` + wolfLoopbackShimPath + ` ] || ! out=$(LD_PRELOAD=` + wolfLoopbackShimPath + ` /bin/true 2>&1) || [ -n "$out" ]; then
-  echo "cannot preload ` + wolfLoopbackShimPath + `: $out" >&2
+// It refuses to start a Wolf that doesn't know WOLF_HTTP_SERVERS (older than
+// xerktech/wolf 91fe38e, XERK-1946): one would ignore withWolfHTTPServersOff
+// and serve Moonlight HTTP/HTTPS on the node IP, where its HTTPS lets an
+// unpaired client in (XERK-1682). Wolf reads the name from its binary's
+// strings, so the binary holding it is the check.
+//
+// It refuses one without WOLF_LOBBY_KEEPS_JOYPADS (xerktech/wolf XERK-2365) the
+// same way: wolf-agent keeps a paused lobby stream's device nodes for joypads
+// such a Wolf destroys, and a node left behind opens whichever device gets its
+// minor next (input-hotplug.md).
+var wolfCommand = []string{"/bin/sh", "-c", `if ! grep -qF ` + wolfHTTPServersEnv + ` ` + wolfBinary + `; then
+  echo "` + wolfBinary + ` predates ` + wolfHTTPServersEnv + ` (needs xerktech/wolf >= 91fe38e), refusing to serve its HTTP/HTTPS on the node" >&2
   exit 1
 fi
-export LD_PRELOAD="` + wolfLoopbackShimPath + `${LD_PRELOAD:+ $LD_PRELOAD}"
+if ! grep -qF ` + wolfLobbyKeepsJoypadsEnv + ` ` + wolfBinary + `; then
+  echo "` + wolfBinary + ` predates ` + wolfLobbyKeepsJoypadsEnv + ` (needs xerktech/wolf with XERK-2365), whose joypads wolf-agent would leave nodes for" >&2
+  exit 1
+fi
 if [ ! -c "${WOLF_RENDER_NODE:-}" ]; then
   for n in /dev/dri/renderD*; do
     if [ -c "$n" ]; then export WOLF_RENDER_NODE="$n"; break; fi
@@ -2260,9 +2635,80 @@ if [ ! -c "${WOLF_RENDER_NODE:-}" ]; then
 fi
 exec /entrypoint.sh`}
 
+// withWolfHTTPServersOff turns off Wolf's Moonlight HTTP/HTTPS servers and
+// their mDNS (WOLF_HTTP_SERVERS, xerktech/wolf XERK-1946). The pod is
+// host-networked, so they would otherwise listen on the node IP, and Wolf's
+// HTTPS is reachable by any client on the node's network (XERK-1682). Nothing
+// uses them: Moonlight talks to moonlight-proxy, and the operator drives Wolf
+// through wolf-agent and its socket. It replaces any WOLF_HTTP_SERVERS from a
+// User's wolf policy rather than letting it turn them back on.
+func withWolfHTTPServersOff(env []corev1.EnvVar) []corev1.EnvVar {
+	env = slices.DeleteFunc(env, func(e corev1.EnvVar) bool { return e.Name == wolfHTTPServersEnv })
+	return append(env, corev1.EnvVar{Name: wolfHTTPServersEnv, Value: "FALSE"})
+}
+
+// withWolfLobbyKeepsJoypads makes a stream that ends in Wolf's lobby leave its
+// joypads plugged into the game for the session's next stream
+// (WOLF_LOBBY_KEEPS_JOYPADS, xerktech/wolf XERK-2365). Every /resume stops the
+// stream and adds a new one, so Wolf would otherwise destroy and recreate the
+// pads, and WoW under Wine kept the new one only about half the time.
+// wolf-agent relies on it (it keeps a paused lobby stream's device nodes), so
+// it replaces any value from a User's wolf policy.
+func withWolfLobbyKeepsJoypads(env []corev1.EnvVar) []corev1.EnvVar {
+	env = slices.DeleteFunc(env, func(e corev1.EnvVar) bool { return e.Name == wolfLobbyKeepsJoypadsEnv })
+	return append(env, corev1.EnvVar{Name: wolfLobbyKeepsJoypadsEnv, Value: "TRUE"})
+}
+
+const (
+	wolfHTTPServersEnv       = "WOLF_HTTP_SERVERS"
+	wolfLobbyKeepsJoypadsEnv = "WOLF_LOBBY_KEEPS_JOYPADS"
+	// Where the Wolf image's entrypoint runs Wolf from.
+	wolfBinary = "/wolf/wolf"
+)
+
 // AppHomePath is HOME in the GOW app images. The operator mounts the App's own
 // state there (wolf-data, state/<app>) unless the App mounts something itself.
 const AppHomePath = "/home/retro"
+
+// stateMountsDir holds an App's spec.stateMounts on its wolf-data PVC, one
+// subdirectory each: beside state/, never inside it.
+const stateMountsDir = "mounts"
+
+// stateMountsRoot is where an App container gets its spec.stateMounts, one
+// directory each. The runtime resolves a mount point through links in the
+// container's filesystem, so a link a game plants in a volume it writes (the
+// shared Steam home, /games) would put the User's directory wherever it
+// points, over /etc for one (XERK-2713). Under this root a path resolves only
+// through the image: validateBuiltPod refuses any other mount at, above or
+// under it. Pressure-vessel shares /srv with Proton games like the home.
+const stateMountsRoot = "/srv/direwolf/state"
+
+// isStateMount reports whether m is one of the operator's spec.stateMounts.
+func isStateMount(m *corev1.VolumeMount) bool {
+	return m.Name == "wolf-data" && path.Dir(mountTarget(m)) == stateMountsRoot &&
+		path.Dir(m.SubPath) == stateMountsDir && m.SubPathExpr == ""
+}
+
+// validateStateMountsRoot refuses, in a container with spec.stateMounts, any
+// other mount at, above or under stateMountsRoot: one above would let its
+// volume's links redirect the stateMounts, one under would be redirected by
+// links in the User's own directories.
+func validateStateMountsRoot(ctr *corev1.Container) error {
+	if !slices.ContainsFunc(ctr.VolumeMounts, func(m corev1.VolumeMount) bool { return isStateMount(&m) }) {
+		return nil
+	}
+	for i := range ctr.VolumeMounts {
+		m := &ctr.VolumeMounts[i]
+		if isStateMount(m) {
+			continue
+		}
+		p := mountTarget(m)
+		if p == "/" || p == stateMountsRoot || strings.HasPrefix(stateMountsRoot, p+"/") || strings.HasPrefix(p, stateMountsRoot+"/") {
+			return fmt.Errorf("validation failed: container %q mounts volume %q at %s, at, above or under %s where the operator mounts spec.stateMounts", ctr.Name, m.Name, p, stateMountsRoot)
+		}
+	}
+	return nil
+}
 
 // withMountUnlessTaken appends each of add to mounts unless mounts already
 // has something at its path.
@@ -2315,6 +2761,79 @@ func steamRelinkContainer(containers []corev1.Container, image string) *corev1.C
 	return nil
 }
 
+// useUserLibrary points the App's volumes on the shared library's PVCs at the
+// User's own library (User.spec.library), so a Steam App runs in that User's
+// Steam home with their games. A game catalogued from another library is
+// refused: it is installed there only (moonlight-proxy hides it as well).
+func (c *SessionController) useUserLibrary(spec *corev1.PodSpec, user *v1alpha1types.User, app *v1alpha1types.App) error {
+	if !v1alpha1types.AppVisibleTo(app, user.LibraryOwner()) {
+		return fmt.Errorf("app %s is a game in another user's library", app.Name)
+	}
+	if user.Spec.Library == nil {
+		return nil
+	}
+	users, err := c.UserInformer.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("listing users: %w", err)
+	}
+	others := make([]v1alpha1types.User, 0, len(users))
+	for _, u := range users {
+		if u.Namespace == user.Namespace {
+			others = append(others, *u)
+		}
+	}
+	lib := LibraryRef{Owner: user.Name, HomePVC: user.Spec.Library.HomeClaimName, GamesPVC: user.Spec.Library.GamesClaimName}
+	if err := libraryClaimsConflict(lib, c.LibraryHomePVC, c.LibraryGamesPVC, others); err != nil {
+		return err
+	}
+	for i := range spec.Volumes {
+		pvc := spec.Volumes[i].PersistentVolumeClaim
+		switch {
+		case pvc == nil:
+		case c.LibraryHomePVC != "" && pvc.ClaimName == c.LibraryHomePVC:
+			pvc.ClaimName = user.Spec.Library.HomeClaimName
+		case c.LibraryGamesPVC != "" && pvc.ClaimName == c.LibraryGamesPVC:
+			pvc.ClaimName = user.Spec.Library.GamesClaimName
+		}
+	}
+	return nil
+}
+
+// libraryOpenOn names a Library pod that mounts a claim the session pod
+// would, or returns "". moonlight-proxy refuses a launch only while the
+// User's own library's Library is open; a Library opened before an admin
+// moved claims between Users would still share a home with this session.
+// Read live, like every Steam lock check.
+func (c *SessionController) libraryOpenOn(namespace string, spec *corev1.PodSpec) (string, error) {
+	claims := map[string]bool{}
+	for _, v := range spec.Volumes {
+		if v.PersistentVolumeClaim != nil {
+			claims[v.PersistentVolumeClaim.ClaimName] = true
+		}
+	}
+	if len(claims) == 0 {
+		return "", nil
+	}
+	ctx := c.runCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pods, err := c.K8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: v1alpha1types.LibraryPodLabel + "=" + v1alpha1types.LibraryPodLabelValue,
+	})
+	if err != nil {
+		return "", fmt.Errorf("listing Library pods: %w", err)
+	}
+	for i := range pods.Items {
+		for _, v := range pods.Items[i].Spec.Volumes {
+			if pvc := v.PersistentVolumeClaim; pvc != nil && claims[pvc.ClaimName] {
+				return fmt.Sprintf("the Library %s is open on claim %s", pods.Items[i].Name, pvc.ClaimName), nil
+			}
+		}
+	}
+	return "", nil
+}
+
 func (c *SessionController) podName(session *v1alpha1types.Session) string {
 	return session.Name
 }
@@ -2324,21 +2843,29 @@ func (c *SessionController) allocatePorts(
 	ctx context.Context,
 	session *v1alpha1types.Session,
 ) error {
+	if session.Spec.IsVR() {
+		// No Wolf, so no port block: only the VR server's port.
+		return c.allocateVRPort(session)
+	}
 	owner := c.portOwner(session)
-	if session.Status.Ports != (v1alpha1types.SessionPorts{}) {
+	claimed := false
+	if session.Status.Ports.HTTP != 0 {
 		err := c.ports.Claim(owner, session.Status.Ports)
 		if err == nil {
-			return nil
+			claimed = true
+		} else {
+			klog.Warningf("Session %s/%s: re-allocating ports: %v", session.Namespace, session.Name, err)
 		}
-		klog.Warningf("Session %s/%s: re-allocating ports: %v", session.Namespace, session.Name, err)
 	}
-
-	ports, err := c.ports.Allocate(owner)
-	if err != nil {
-		return err
+	if !claimed {
+		ports, err := c.ports.Allocate(owner)
+		if err != nil {
+			return err
+		}
+		ports.VR = session.Status.Ports.VR
+		session.Status.Ports = ports
 	}
-	session.Status.Ports = ports
-	return nil
+	return c.allocateVRPort(session)
 }
 
 // claimRecordedPorts re-registers the port blocks recorded in sessions'
@@ -2348,8 +2875,16 @@ func (c *SessionController) claimRecordedPorts(sessions []*v1alpha1types.Session
 		if session.Status.Ports == (v1alpha1types.SessionPorts{}) {
 			continue
 		}
-		if err := c.ports.Claim(c.portOwner(session), session.Status.Ports); err != nil {
-			klog.Warningf("Session %s/%s: not restoring port allocation: %v", session.Namespace, session.Name, err)
+		// A VR Session records only ports.vr: it has no block to claim.
+		if session.Status.Ports.HTTP != 0 {
+			if err := c.ports.Claim(c.portOwner(session), session.Status.Ports); err != nil {
+				klog.Warningf("Session %s/%s: not restoring port allocation: %v", session.Namespace, session.Name, err)
+			}
+		}
+		if vr := session.Status.Ports.VR; vr != 0 && c.vrPorts != nil {
+			if err := c.vrPorts.ClaimBase(c.portOwner(session), vr); err != nil {
+				klog.Warningf("Session %s/%s: not restoring VR port allocation: %v", session.Namespace, session.Name, err)
+			}
 		}
 	}
 }
@@ -2374,6 +2909,9 @@ func (c *SessionController) releaseUnusedPorts() error {
 		live.Insert(c.portOwner(s))
 	}
 	c.ports.Retain(live)
+	if c.vrPorts != nil {
+		c.vrPorts.Retain(live)
+	}
 	return nil
 }
 
@@ -2404,7 +2942,10 @@ func (c *SessionController) reconcileActiveStreams(
 		}
 	}
 	if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || !podReady(pod) {
-		return fmt.Errorf("pod %s/%s not ready (phase %s)", pod.Namespace, pod.Name, pod.Status.Phase)
+		return fmt.Errorf("%w: pod %s/%s (phase %s)", errPodNotReady, pod.Namespace, pod.Name, pod.Status.Phase)
+	}
+	if err := c.appPodReady(pod); err != nil {
+		return err
 	}
 	// The pod is on the host network, so this is also the node IP Moonlight
 	// streams from.
@@ -2443,12 +2984,30 @@ func (c *SessionController) reconcileActiveStreams(
 
 	keyIVHash := util.Hash([]byte(session.Spec.Config.AESKey), []byte(session.Spec.Config.AESIV))
 	var found bool
+	var foundID string
+	var matches int
+	// Whether Wolf encrypts RTSP for the stream: as Wolf lists it, or as its
+	// AddSession reply says below. Never from spec: an older Wolf ignores the
+	// request and the client must then get plaintext rtsp://.
+	var encryptedRTSP bool
 	for _, s := range sessions {
 		sHash := util.Hash([]byte(s.AESKey), []byte(s.AESIV))
 		if bytes.Equal(sHash, keyIVHash) {
 			found = true
-			break
+			matches++
+			// Wolf lists a stream's session ID as its client_id.
+			foundID = s.ClientID
+			encryptedRTSP = s.RTSPEncrypted
 		}
+	}
+
+	if matches > 1 {
+		// A retry added a second stream under the same ID before a timed-out
+		// add landed (XERK-2116): neither can be stopped alone.
+		if freshErr := c.confirmFresh(ctx, session); freshErr != nil {
+			return freshErr
+		}
+		return c.endSessionErr(ctx, session, "Wolf has more than one stream for its keys")
 	}
 
 	status := &session.Status
@@ -2462,7 +3021,7 @@ func (c *SessionController) reconcileActiveStreams(
 			if reason := c.streamStalledReason(ctx, session, agentClient, agentURL); reason != "" {
 				return c.endSessionErr(ctx, session, reason)
 			}
-			status.StreamURL = "rtsp://" + net.JoinHostPort(podIP, strconv.Itoa(int(status.Ports.RTSP)))
+			status.StreamURL = streamURL(podIP, status.Ports.RTSP, encryptedRTSP)
 			return nil
 		}
 		// The stream we attached is gone: the client disconnected, or
@@ -2482,9 +3041,21 @@ func (c *SessionController) reconcileActiveStreams(
 		if freshErr := c.confirmFresh(ctx, session); freshErr != nil {
 			return freshErr
 		}
-		// The status update after AddSession was lost. The stream's ID is
-		// unknown, so it cannot be stopped or adopted: end the session.
-		return c.endSessionErr(ctx, session, "Wolf has an unrecorded stream for it")
+		if foundID == "" {
+			// The stream's ID is unknown, so it cannot be stopped or
+			// adopted: end the session.
+			return c.endSessionErr(ctx, session, "Wolf has an unrecorded stream for it")
+		}
+		// An AddSession whose answer we never got: it timed out while Wolf
+		// completed it (XERK-2116), or its status write was lost. Adopt the
+		// stream rather than end a healthy session; without a baseline, the
+		// first poll takes one (streamStalledReason).
+		klog.Infof("Session %s/%s: adopting Wolf stream %s added for it", session.Namespace, session.Name, foundID)
+		status.WolfSessionID = foundID
+		status.AttachedGeneration = session.Generation
+		status.DisconnectedAt = nil
+		status.StreamURL = streamURL(podIP, status.Ports.RTSP, encryptedRTSP)
+		return nil
 	}
 
 	if status.DisconnectedAt != nil && !resumed {
@@ -2603,12 +3174,15 @@ func (c *SessionController) reconcileActiveStreams(
 			return err
 		}
 		baseline := videoBaseline(ctx, session, agentClient, agentURL)
-		sessionID, err := wolfclient.AddSession(ctx, wolfSession)
+		addClient := *agentClient
+		addClient.Timeout = wolfAddSessionTimeout
+		added, err := wolfapi.NewClient(agentURL, &addClient).AddSession(ctx, wolfSession)
 
 		if err != nil {
 			return fmt.Errorf("failed to create session: %w", err)
 		}
-		status.WolfSessionID = sessionID
+		status.WolfSessionID = added.SessionID
+		encryptedRTSP = added.RTSPEncrypted
 		status.AttachedGeneration = session.Generation
 		status.DisconnectedAt = nil
 		if baseline != nil {
@@ -2616,8 +3190,18 @@ func (c *SessionController) reconcileActiveStreams(
 		}
 	}
 
-	status.StreamURL = "rtsp://" + net.JoinHostPort(podIP, strconv.Itoa(int(status.Ports.RTSP)))
+	status.StreamURL = streamURL(podIP, status.Ports.RTSP, encryptedRTSP)
 	return nil
+}
+
+// streamURL is the sessionUrl0 Moonlight connects RTSP to. rtspenc:// makes
+// it use Sunshine's encrypted RTSP, which Wolf then requires for the stream.
+func streamURL(podIP string, port int32, encryptedRTSP bool) string {
+	scheme := "rtsp://"
+	if encryptedRTSP {
+		scheme = "rtspenc://"
+	}
+	return scheme + net.JoinHostPort(podIP, strconv.Itoa(int(port)))
 }
 
 // stopStaleStreams stops the streams Wolf still has before the pod attaches a
@@ -2785,6 +3369,7 @@ func wolfSessionFor(session *v1alpha1types.Session, podIP string) (wolfapi.Sessi
 		// to wolf, we just need a client ID wolf accepts for this specific
 		// pairing/client...
 		// ClientID:   "4193251087262667199",
-		RTSPFakeIP: podIP,
+		RTSPFakeIP:    podIP,
+		RTSPEncrypted: session.Spec.Config.EncryptedRTSP,
 	}, nil
 }

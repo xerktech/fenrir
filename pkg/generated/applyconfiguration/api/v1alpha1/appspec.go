@@ -24,6 +24,10 @@ import (
 
 // AppSpecApplyConfiguration represents a declarative configuration of the AppSpec type for use
 // with apply.
+//
+// AppSpec is an App's spec. vrPort needs requireAppPod: the VR port is a
+// hostPort on the App pod, off the host network; in the host-networked
+// session pod a VR server would listen on the node's own network.
 type AppSpecApplyConfiguration struct {
 	// Name of the app to be presented to the user
 	Title *string `json:"title,omitempty"`
@@ -58,6 +62,29 @@ type AppSpecApplyConfiguration struct {
 	// creates per Session. Omitted: no GPU from this field (the pod template
 	// may still reference its own claims). A per-game setting the scanner keeps.
 	GPU *AppGPUApplyConfiguration `json:"gpu,omitempty"`
+	// RequireAppPod refuses Sessions unless the operator runs the App in its
+	// own pod off the host network (--app-pod-host-dir). For an App whose
+	// programs listen on 127.0.0.1 (Battle.net's client and Agent): in the
+	// host-networked session pod that is the node's loopback, open to every
+	// process on the node, and two Sessions on one node collide on fixed ports.
+	RequireAppPod *bool `json:"requireAppPod,omitempty"`
+	// VRPort gives each Session one host port, from the operator's
+	// --vr-port-range, for a VR server (WiVRn) in the App pod: TCP and UDP
+	// on the same number, declared as hostPorts on the App's first container
+	// and handed to every App container as DIREWOLF_VR_PORT. A headset dials
+	// it at the node's IP. Needs requireAppPod.
+	VRPort *bool `json:"vrPort,omitempty"`
+	// StateMounts are directories kept per User and App: each is the
+	// subdirectory mounts/<name> of the volumeClaimTemplate's PVC, mounted at
+	// /srv/direwolf/state/<name> in every App container. For an App whose
+	// home is shared (the Steam home) but which needs some state of its own,
+	// such as a VR server's pairing keys. The App can't mount that PVC itself:
+	// it holds Wolf's data too. Needs volumeClaimTemplate.
+	//
+	// The path is fixed, never in a volume (XERK-2713): the runtime follows
+	// links at a mount point, so one in a volume a game writes could put the
+	// User's directory over /etc. The image links its own paths there.
+	StateMounts []StateMountApplyConfiguration `json:"stateMounts,omitempty"`
 }
 
 // AppSpecApplyConfiguration constructs a declarative configuration of the AppSpec type for use with
@@ -137,5 +164,34 @@ func (b *AppSpecApplyConfiguration) WithHidden(value bool) *AppSpecApplyConfigur
 // If called multiple times, the GPU field is set to the value of the last call.
 func (b *AppSpecApplyConfiguration) WithGPU(value *AppGPUApplyConfiguration) *AppSpecApplyConfiguration {
 	b.GPU = value
+	return b
+}
+
+// WithRequireAppPod sets the RequireAppPod field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RequireAppPod field is set to the value of the last call.
+func (b *AppSpecApplyConfiguration) WithRequireAppPod(value bool) *AppSpecApplyConfiguration {
+	b.RequireAppPod = &value
+	return b
+}
+
+// WithVRPort sets the VRPort field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the VRPort field is set to the value of the last call.
+func (b *AppSpecApplyConfiguration) WithVRPort(value bool) *AppSpecApplyConfiguration {
+	b.VRPort = &value
+	return b
+}
+
+// WithStateMounts adds the given value to the StateMounts field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the StateMounts field.
+func (b *AppSpecApplyConfiguration) WithStateMounts(values ...*StateMountApplyConfiguration) *AppSpecApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithStateMounts")
+		}
+		b.StateMounts = append(b.StateMounts, *values[i])
+	}
 	return b
 }

@@ -8,9 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path"
+	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
@@ -44,10 +48,20 @@ func main() {
 	// the NodePort range (30000-32767).
 	sessionPortRange := flag.String("session-port-range", "20000-20999",
 		"Host port range (MIN-MAX) session pods get their port blocks from")
+	vrPortRange := flag.String("vr-port-range", "",
+		"Host port range (MIN-MAX) VR ports are allocated from, one per Session of an App with spec.vrPort; "+
+			"must not overlap --session-port-range. Empty: such Apps are refused")
 	sessionNodeSelector := flag.String("session-node-selector", "",
 		"Node labels session pods are pinned to, e.g. kubernetes.io/hostname=talos04.xerktech.com")
 	sessionTolerations := flag.String("session-tolerations", "",
 		"Comma-separated taints (key[=value]:Effect) session pods tolerate, e.g. nvidia.com/gpu=present:NoSchedule")
+	appPodHostDir := flag.String("app-pod-host-dir", "",
+		"Absolute node directory under which each Session's App runs in a user-namespaced pod of its own, apart from Wolf "+
+			"(must be on a mount with shared propagation, and used by this operator alone: it removes the directories of "+
+			"Sessions it doesn't know); empty runs the App in the session pod")
+	vrWheel := flag.Bool("vr-wheel", false,
+		"Serve DIREWOLF_WHEEL_SOCKET to vrPort Apps: a privileged helper (the Session's input-bridge) makes the uinput "+
+			"wheel wivrn-server asks for and publishes its node into the App (needs --app-pod-host-dir)")
 	disconnectGracePeriod := flag.Duration("disconnect-grace-period", 10*time.Minute,
 		"How long a session's pod is kept after its Moonlight client disconnects, so /resume can re-attach")
 	libraryPort := flag.Int("library-port", 0,
@@ -56,11 +70,20 @@ func main() {
 		"Comma-separated CIDRs of the Ingress controller, the only peers allowed to the Library page. Required with --library-port")
 	libraryProxySecretFile := flag.String("library-proxy-secret-file", "",
 		"File holding the secret the proxy sends in "+controllers.LibraryProxySecretHeader+". Required with --library-port")
+	libraryUserHeader := flag.String("library-user-header", cmp.Or(os.Getenv("LIBRARY_USER_HEADER"), controllers.DefaultLibraryUserHeader),
+		"Header the trusted proxy names the signed-in user in; a User of that name with spec.library gets their own Library")
 	libraryImage := flag.String("library-image", cmp.Or(os.Getenv("LIBRARY_IMAGE"), "ghcr.io/games-on-whales/fenrir/library:main"),
 		"Library (Steam + Heroic desktop) image")
+	maxSessions := flag.Int("max-concurrent-sessions", 1,
+		"How many users may play at once; the VR page refuses further VR sessions (-1 = unlimited). Keep equal to moonlight-proxy's")
+	headsetsProxySecretFile := flag.String("headsets-proxy-secret-file", "",
+		"File holding the secret the VR page's own proxy (the headsets host) sends in "+controllers.LibraryProxySecretHeader+
+			". It serves that page on its own host, never the Library's (the desktop runs user code there). Empty: no page; needs --library-port")
 	libraryHomePVC := flag.String("library-home-pvc", "", "PVC holding the shared Steam home. Required with --library-port")
 	libraryGamesPVC := flag.String("library-games-pvc", "", "PVC holding the shared game library. Required with --library-port")
 	libraryGamesPath := flag.String("library-games-path", "/games", "Where the Library mounts the game library")
+	libraryWoWAddons := flag.String("library-wow-addons", os.Getenv("LIBRARY_WOW_ADDONS"),
+		`JSON list of WoW addons the Library installs and keeps updated, e.g. [{"name":"ConsolePort","source":{"type":"github","repo":"seblindfors/ConsolePort","asset":"ConsolePort-*.zip"},"flavors":["retail"]}]. Addons dropped from it are uninstalled`)
 	libraryIdleTimeout := flag.Duration("library-idle-timeout", controllers.DefaultLibraryIdleTimeout,
 		"How long the Library may go without browser traffic (and with nothing downloading) before it is stopped")
 	libraryMaxRuntime := flag.Duration("library-max-runtime", controllers.DefaultLibraryMaxRuntime,
@@ -69,12 +92,35 @@ func main() {
 		"App copied for each installed Steam game (its pod template runs $"+controllers.LaunchCommandEnv+"). Empty: Steam games are not catalogued. Needs --library-port")
 	catalogueHeroicApp := flag.String("catalogue-heroic-app", "",
 		"App copied for each installed Epic/GOG game, launched through Heroic. Empty: Heroic games are not catalogued. Needs --library-port")
+	catalogueNexusApp := flag.String("catalogue-nexus-app", "",
+		"App copied for each Microsoft Store game installed with Xodus Nexus. Empty: Nexus games are not catalogued. Needs --library-port")
+	catalogueBattlenetApp := flag.String("catalogue-battlenet-app", "",
+		"App copied for each Blizzard game installed with Battle.net (its pod template runs launch-battlenet, which reads $BATTLENET_PRODUCT). Empty: Battle.net games are not catalogued. Needs --library-port")
 	rommURL := flag.String("romm-url", "",
 		"RomM's base URL, e.g. http://romm.games.svc:8080; its token is read from $ROMM_TOKEN. Empty: ROMs are not catalogued")
 	rommApp := flag.String("romm-app", "",
 		"App copied for each playable RomM ROM (a RetroArch session; its pod template mounts RomM's library at "+controllers.RomMLibraryPath+" and runs $"+controllers.LaunchCommandEnv+"). Required with --romm-url")
 	rommCollection := flag.Int("romm-collection-id", 0,
 		"Only catalogue the ROMs in this RomM collection. 0: every ROM")
+	provisionGroup := flag.String("provision-group", os.Getenv("PROVISION_GROUP"),
+		"Group whose members get a User with a library of their own on first Library sign-in. Needs --library-port")
+	provisionAllowedUsers := flag.String("provision-allowed-users", os.Getenv("PROVISION_ALLOWED_USERS"),
+		"Comma-separated usernames (as in --library-user-header) provisioned whatever their groups, for proxies that send none. "+
+			"Off when this and --provision-group are both empty")
+	libraryGroupsHeader := flag.String("library-groups-header", cmp.Or(os.Getenv("LIBRARY_GROUPS_HEADER"), controllers.DefaultLibraryGroupsHeader),
+		"Header the trusted proxy lists the signed-in user's groups in")
+	libraryGroupsSeparator := flag.String("library-groups-separator", cmp.Or(os.Getenv("LIBRARY_GROUPS_SEPARATOR"), controllers.DefaultLibraryGroupsSeparator),
+		"Separator between the groups in --library-groups-header")
+	provisionUserTemplate := flag.String("provision-user-template", os.Getenv("PROVISION_USER_TEMPLATE"),
+		"JSON or YAML User spec (resources, volumes, sidecarPolicies; no library) every provisioned User gets")
+	provisionHomeClass := flag.String("provision-home-storage-class", os.Getenv("PROVISION_HOME_STORAGE_CLASS"),
+		"StorageClass of a provisioned User's Steam home PVC. Empty: the cluster default")
+	provisionHomeSize := flag.String("provision-home-size", cmp.Or(os.Getenv("PROVISION_HOME_SIZE"), "100Gi"),
+		"Size of a provisioned User's Steam home PVC")
+	provisionGamesClass := flag.String("provision-games-storage-class", os.Getenv("PROVISION_GAMES_STORAGE_CLASS"),
+		"StorageClass of a provisioned User's game library PVC. Empty: the cluster default")
+	provisionGamesSize := flag.String("provision-games-size", cmp.Or(os.Getenv("PROVISION_GAMES_SIZE"), "1Ti"),
+		"Size of a provisioned User's game library PVC")
 	klog.InitFlags(nil)
 	flag.Parse()
 
@@ -82,15 +128,36 @@ func main() {
 	if err != nil {
 		klog.Fatalf("--session-port-range: %v", err)
 	}
+	var vrRange controllers.PortRange
+	if *vrPortRange != "" {
+		if vrRange, err = controllers.ParseVRPortRange(*vrPortRange); err != nil {
+			klog.Fatalf("--vr-port-range: %v", err)
+		}
+		if vrRange.Overlaps(portRange) {
+			klog.Fatalf("--vr-port-range %s overlaps --session-port-range %s", *vrPortRange, *sessionPortRange)
+		}
+	}
 	nodeSelector, err := labels.ConvertSelectorToLabelsMap(*sessionNodeSelector)
 	if err != nil {
 		klog.Fatalf("--session-node-selector: %v", err)
+	}
+	if *appPodHostDir != "" {
+		if !path.IsAbs(*appPodHostDir) || path.Clean(*appPodHostDir) == "/" {
+			klog.Fatalf("--app-pod-host-dir must be an absolute directory other than /, got %q", *appPodHostDir)
+		}
+		*appPodHostDir = path.Clean(*appPodHostDir)
+	}
+	if *vrWheel && *appPodHostDir == "" {
+		klog.Fatal("--vr-wheel needs --app-pod-host-dir: the wheel's node is published through the Session's host directory")
 	}
 	tolerations, err := controllers.ParseTolerations(*sessionTolerations)
 	if err != nil {
 		klog.Fatalf("--session-tolerations: %v", err)
 	}
 
+	if *maxSessions == 0 || *maxSessions < -1 {
+		klog.Fatal("--max-concurrent-sessions must be >= 1, or -1 for unlimited")
+	}
 	if *disconnectGracePeriod < 0 {
 		klog.Fatalf("--disconnect-grace-period must not be negative, got %s", *disconnectGracePeriod)
 	}
@@ -108,6 +175,15 @@ func main() {
 			klog.Fatalf("--library-proxy-secret-file: %v", err)
 		}
 	}
+	headsetsProxySecret, err := readHeadsetsProxySecret(*headsetsProxySecretFile, *libraryPort, libraryProxySecret)
+	if err != nil {
+		klog.Fatalf("--headsets-proxy-secret-file: %v", err)
+	}
+	// An invalid name ("X Bad:") never arrives, so every visitor would get
+	// the shared Library.
+	if *libraryPort != 0 && !httpguts.ValidHeaderFieldName(*libraryUserHeader) {
+		klog.Fatalf("--library-user-header %q is not a valid header name", *libraryUserHeader)
+	}
 	if *libraryPort < 0 || *libraryPort > 65535 {
 		klog.Fatalf("--library-port must be 0-65535, got %d", *libraryPort)
 	}
@@ -119,8 +195,14 @@ func main() {
 	if pathErr := controllers.ValidateLibraryGamesPath(*libraryGamesPath); *libraryPort != 0 && pathErr != nil {
 		klog.Fatalf("--library-games-path: %v", pathErr)
 	}
-	if *libraryPort == 0 && (*catalogueSteamApp != "" || *catalogueHeroicApp != "") {
-		klog.Fatal("--catalogue-steam-app and --catalogue-heroic-app need --library-port: the catalogue is read from the Library")
+	// Not fatal: one typo in an optional Library value must not stop game
+	// sessions. The Library then leaves the installed addons as they are.
+	wowAddons, wowAddonsErr := controllers.ParseWoWAddons(*libraryWoWAddons)
+	if wowAddonsErr != nil {
+		klog.Errorf("--library-wow-addons: %v; the Library leaves WoW addons as they are", wowAddonsErr)
+	}
+	if *libraryPort == 0 && (*catalogueSteamApp != "" || *catalogueHeroicApp != "" || *catalogueNexusApp != "" || *catalogueBattlenetApp != "") {
+		klog.Fatal("--catalogue-steam-app, --catalogue-heroic-app, --catalogue-nexus-app and --catalogue-battlenet-app need --library-port: the catalogue is read from the Library")
 	}
 	if *libraryIdleTimeout <= 0 {
 		klog.Fatalf("--library-idle-timeout must be positive, got %s", *libraryIdleTimeout)
@@ -131,6 +213,18 @@ func main() {
 
 	if (*rommURL == "") != (*rommApp == "") {
 		klog.Fatal("--romm-url and --romm-app go together")
+	}
+
+	var provisionOpts controllers.ProvisionerOptions
+	if *provisionGroup != "" || *provisionAllowedUsers != "" {
+		if *libraryPort == 0 {
+			klog.Fatal("--provision-group and --provision-allowed-users need --library-port: Users are provisioned on Library sign-in")
+		}
+		if provisionOpts, err = provisionerOptions(*provisionGroup, *provisionAllowedUsers, *libraryGroupsHeader, *libraryGroupsSeparator,
+			*provisionUserTemplate, *provisionHomeClass, *provisionHomeSize, *provisionGamesClass, *provisionGamesSize); err != nil {
+			klog.Fatalf("provisioning: %v", err)
+		}
+		provisionOpts.SharedHomePVC, provisionOpts.SharedGamesPVC = *libraryHomePVC, *libraryGamesPVC
 	}
 
 	restConfig, err := util.GetRESTConfig()
@@ -150,6 +244,7 @@ func main() {
 	userInformer := direwolfFactory.Direwolf().V1alpha1().Users().Informer()
 	sessionInformer := direwolfFactory.Direwolf().V1alpha1().Sessions().Informer()
 	pairingInformer := direwolfFactory.Direwolf().V1alpha1().Pairings().Informer()
+	headsetInformer := direwolfFactory.Direwolf().V1alpha1().Headsets().Informer()
 	direwolfFactory.Start(appContext.Done())
 	defer direwolfFactory.Shutdown()
 
@@ -220,11 +315,20 @@ func main() {
 		controllers.SessionControllerOptions{
 			WolfAgentImage:      *wolfAgentImage,
 			SessionPortRange:    portRange,
+			VRPortRange:         vrRange,
 			SessionNodeSelector: nodeSelector,
+			AppPodHostDir:       *appPodHostDir,
+			VRWheel:             *vrWheel,
 			SessionTolerations:  tolerations,
+			LibraryHomePVC:      *libraryHomePVC,
+			LibraryGamesPVC:     *libraryGamesPVC,
 
 			DisconnectGracePeriod: *disconnectGracePeriod,
 		},
+	)
+	sessionController.WatchHeadsets(
+		direwolfClient.DirewolfV1alpha1().Headsets(*namespace),
+		generic.NewInformer[*direwolfv1alpha1.Headset](headsetInformer),
 	)
 
 	var libraryController *controllers.LibraryController
@@ -234,27 +338,34 @@ func main() {
 			*namespace,
 			k8sClient,
 			direwolfClient.DirewolfV1alpha1().Sessions(*namespace),
+			direwolfClient.DirewolfV1alpha1().Users(*namespace),
 			generic.NewInformer[*corev1.Pod](libraryPodInformer),
 			controllers.NewPodExecutor(restConfig, k8sClient),
 			controllers.LibraryControllerOptions{
-				Image:        *libraryImage,
-				HomePVC:      *libraryHomePVC,
-				GamesPVC:     *libraryGamesPVC,
-				GamesPath:    *libraryGamesPath,
-				NodeSelector: nodeSelector,
-				Tolerations:  tolerations,
-				IdleTimeout:  *libraryIdleTimeout,
-				MaxRuntime:   *libraryMaxRuntime,
+				Image:            *libraryImage,
+				HomePVC:          *libraryHomePVC,
+				GamesPVC:         *libraryGamesPVC,
+				GamesPath:        *libraryGamesPath,
+				NodeSelector:     nodeSelector,
+				Tolerations:      tolerations,
+				IdleTimeout:      *libraryIdleTimeout,
+				MaxRuntime:       *libraryMaxRuntime,
+				WoWAddons:        wowAddons,
+				WoWAddonsInvalid: wowAddonsErr != nil,
 			},
 		)
-		if *catalogueSteamApp != "" || *catalogueHeroicApp != "" {
+		if err = libraryController.WatchCloseRequests(pairingInformer, direwolfClient.DirewolfV1alpha1().Pairings(*namespace)); err != nil {
+			klog.Fatalf("Library: %v", err)
+		}
+		if *catalogueSteamApp != "" || *catalogueHeroicApp != "" || *catalogueNexusApp != "" || *catalogueBattlenetApp != "" {
 			libraryController.Catalogue = controllers.NewCatalogue(
 				direwolfClient.DirewolfV1alpha1().Apps(*namespace),
 				libraryController.Exec,
 				*libraryGamesPath,
-				controllers.CatalogueOptions{SteamBaseApp: *catalogueSteamApp, HeroicBaseApp: *catalogueHeroicApp},
+				controllers.CatalogueOptions{SteamBaseApp: *catalogueSteamApp, HeroicBaseApp: *catalogueHeroicApp, NexusBaseApp: *catalogueNexusApp, BattlenetBaseApp: *catalogueBattlenetApp},
 			)
-			catalogueBaseChanged, err = controllers.BaseAppChanges(appInformer, *catalogueSteamApp, *catalogueHeroicApp)
+			libraryController.Catalogue.Users = direwolfClient.DirewolfV1alpha1().Users(*namespace)
+			catalogueBaseChanged, err = libraryController.Catalogue.BaseAppChanges(appInformer)
 			if err != nil {
 				klog.Fatalf("Catalogue: %v", err)
 			}
@@ -264,9 +375,35 @@ func main() {
 		libraryServer := controllers.NewLibraryServer(
 			libraryController,
 			generic.NewLister[*corev1.Pod](libraryPodInformer.GetIndexer()).Namespaced(*namespace),
+			generic.NewLister[*direwolfv1alpha1.User](userInformer.GetIndexer()).Namespaced(*namespace),
+			*libraryUserHeader,
 			libraryTrusted,
 			libraryProxySecret,
 		)
+		// The VR page (XERK-2670) has the headsets host: never the
+		// Library's.
+		libraryServer.HeadsetsSecret = headsetsProxySecret
+		if headsetsProxySecret != nil && *vrPortRange != "" {
+			libraryServer.VRLaunch = &controllers.VRLaunch{
+				Apps:                  generic.NewLister[*direwolfv1alpha1.App](appInformer.GetIndexer()).Namespaced(*namespace),
+				Headsets:              generic.NewLister[*direwolfv1alpha1.Headset](headsetInformer.GetIndexer()).Namespaced(*namespace),
+				Sessions:              direwolfClient.DirewolfV1alpha1().Sessions(*namespace),
+				Pods:                  k8sClient.CoreV1().Pods(*namespace),
+				SessionCache:          generic.NewLister[*direwolfv1alpha1.Session](sessionInformer.GetIndexer()).Namespaced(*namespace),
+				SessionPods:           generic.NewLister[*corev1.Pod](podInformer.GetIndexer()).Namespaced(*namespace),
+				Status:                sessionController.ReadVRStatus,
+				MaxConcurrentSessions: *maxSessions,
+			}
+		}
+		if provisionOpts.Enabled() {
+			libraryServer.Provisioner = controllers.NewProvisioner(
+				*namespace,
+				generic.NewLister[*direwolfv1alpha1.User](userInformer.GetIndexer()).Namespaced(*namespace),
+				direwolfClient.DirewolfV1alpha1().Users(*namespace),
+				k8sClient.CoreV1().PersistentVolumeClaims(*namespace),
+				&provisionOpts,
+			)
+		}
 		go func() {
 			if runErr := libraryServer.Run(appContext, *libraryPort); runErr != nil {
 				klog.Errorf("Library server failed: %v", runErr)
@@ -283,7 +420,7 @@ func main() {
 		if err != nil {
 			klog.Fatalf("RomM: %v", err)
 		}
-		rommBaseChanged, err = controllers.BaseAppChanges(appInformer, *rommApp)
+		rommBaseChanged, err = romm.Catalogue.BaseAppChanges(appInformer)
 		if err != nil {
 			klog.Fatalf("RomM: %v", err)
 		}
@@ -350,4 +487,77 @@ func readProxySecret(path string) ([]byte, error) {
 		return nil, fmt.Errorf("secret is %d bytes, want at least %d", len(secret), controllers.MinLibraryProxySecretLen)
 	}
 	return secret, nil
+}
+
+// readHeadsetsProxySecret reads the headset page's proxy secret; nil for no
+// page (no file).
+func readHeadsetsProxySecret(path string, libraryPort int, librarySecret []byte) ([]byte, error) {
+	if path == "" {
+		return nil, nil
+	}
+	if libraryPort == 0 {
+		return nil, errors.New("needs --library-port: the library server serves the page")
+	}
+	secret, err := readProxySecret(path)
+	if err != nil {
+		return nil, err
+	}
+	// The secret is what tells the two hosts apart.
+	if bytes.Equal(secret, librarySecret) {
+		return nil, errors.New("must differ from --library-proxy-secret-file")
+	}
+	return secret, nil
+}
+
+// provisionerOptions validates the provisioning flags.
+func provisionerOptions(group, allowedUsers, groupsHeader, separator, userTemplate, homeClass, homeSize, gamesClass, gamesSize string) (controllers.ProvisionerOptions, error) {
+	opts := controllers.ProvisionerOptions{Group: group, GroupsHeader: groupsHeader, GroupsSeparator: separator}
+	if strings.TrimSpace(group) != group {
+		return opts, fmt.Errorf("--provision-group %q has surrounding spaces, so no group would ever match", group)
+	}
+	userNames := map[string]string{}
+	// Spaces around a name are the list's formatting, never part of a
+	// username; empty entries (a trailing comma) are dropped.
+	for u := range strings.SplitSeq(allowedUsers, ",") {
+		if u = strings.TrimSpace(u); u == "" {
+			continue
+		}
+		// Ensure refuses such a username at every sign-in, and a second
+		// username mapping to the same User; say so now.
+		name, err := direwolfv1alpha1.UserNameFor(u)
+		if err != nil {
+			return opts, fmt.Errorf("--provision-allowed-users: %q can never be provisioned: %w", u, err)
+		}
+		if other, dup := userNames[name]; dup {
+			return opts, fmt.Errorf("--provision-allowed-users: %q and %q both map to User %s; only one could ever sign in", other, u, name)
+		}
+		userNames[name] = u
+		opts.AllowedUsers = append(opts.AllowedUsers, u)
+	}
+	if allowedUsers != "" && len(opts.AllowedUsers) == 0 {
+		return opts, fmt.Errorf("--provision-allowed-users %q names no one", allowedUsers)
+	}
+	if groupsHeader == "" || separator == "" {
+		return opts, errors.New("--library-groups-header and --library-groups-separator must not be empty")
+	}
+	// An invalid name ("X Bad:") never arrives, so no member would match.
+	if !httpguts.ValidHeaderFieldName(groupsHeader) {
+		return opts, fmt.Errorf("--library-groups-header %q is not a valid header name", groupsHeader)
+	}
+	var err error
+	if opts.UserTemplate, err = controllers.ParseProvisionUserTemplate(userTemplate); err != nil {
+		return opts, fmt.Errorf("--provision-user-template: %w", err)
+	}
+	opts.Home.StorageClassName, opts.Games.StorageClassName = homeClass, gamesClass
+	for _, c := range []struct {
+		flag, value string
+		into        *resource.Quantity
+	}{{"--provision-home-size", homeSize, &opts.Home.Size}, {"--provision-games-size", gamesSize, &opts.Games.Size}} {
+		q, parseErr := resource.ParseQuantity(c.value)
+		if parseErr != nil || q.Sign() <= 0 {
+			return opts, fmt.Errorf("%s: want a positive quantity, got %q", c.flag, c.value)
+		}
+		*c.into = q
+	}
+	return opts, nil
 }

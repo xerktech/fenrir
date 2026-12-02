@@ -268,6 +268,35 @@ func TestAgentKeepsDevicesMovedToLobby(t *testing.T) {
 	}
 }
 
+// Wolf keeps a lobby stream's joypads plugged into the game when it ends
+// (WOLF_LOBBY_KEEPS_JOYPADS), for the next stream to take over: a pause of the
+// joined stream stops it but keeps their nodes, or the game would see them
+// unplugged (XERK-2365). A stream that never joined is cleared as before
+// (TestAgentPauseClearsDevices).
+func TestAgentPauseKeepsLobbyStreamDevices(t *testing.T) {
+	client := newLobbyClient()
+	a := lobbyAgent(t, client)
+	entry := deviceEntry(t, a)
+	client.startStream()
+	client.wantJoin(t)
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if stream, _ := a.lobby.joinedStream(); stream == wolfStreamID {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("join never completed")
+		}
+	}
+	client.send(wolfapi.PauseStreamEventType, `{"session_id":"`+wolfStreamID+`"}`)
+	client.send("Done", "") // unbuffered: the pause has been handled
+	if got := client.stopCalls(); !slices.Equal(got, []string{wolfStreamID}) {
+		t.Errorf("stopped %v, want the paused stream", got)
+	}
+	if _, err := os.Stat(entry); err != nil {
+		t.Errorf("pause of the lobby stream dropped its device: %v", err)
+	}
+}
+
 // Until the join is under way, a stream's unplugs are its own: Wolf relays
 // unplugs to the lobby only for streams already in it.
 func TestAgentUnplugBeforeJoin(t *testing.T) {
@@ -436,8 +465,18 @@ func TestAgentStaleJoinResultDoesNotClobberNextStream(t *testing.T) {
 // the ended stream's join returned meanwhile.
 func TestAgentStaleJoinDoesNotStealHeldUnplugs(t *testing.T) {
 	_, entry := overlap(t)
-	if _, err := os.Stat(entry); !os.IsNotExist(err) {
-		t.Errorf("B's held unplug was never handled after B's join failed: %v", err)
+	// Polled: under -race the agent can take longer than overlap's 50 ms
+	// to handle B's failed join (XERK-2843).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := os.Stat(entry)
+		if os.IsNotExist(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("B's held unplug was never handled after B's join failed: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -698,6 +737,7 @@ func joinedOnFreshSubscription(t *testing.T, client *resubClient, beforeResubscr
 	sendOn(ch, wolfapi.RTPVideoPingEventType, `{}`)
 	sendOn(ch, wolfapi.RTPAudioPingEventType, `{}`)
 	client.wantJoin(t)
+	waitJoined(t, a, wolfStreamID, streamKey)
 	entry = deviceEntry(t, a)
 	close(ch)
 	// Wolf's events while the agent waits to resubscribe are lost.
@@ -711,15 +751,16 @@ func joinedOnFreshSubscription(t *testing.T, client *resubClient, beforeResubscr
 // A pause Wolf sends while the event stream is down is lost for good (Wolf
 // replays nothing), but it takes the stream out of the lobby. After
 // resubscribing, the agent must stop it as the pause would have, so the
-// operator sees the disconnect, and drop its devices (XERK-1378).
+// operator sees the disconnect (XERK-1378). Its devices stay: Wolf keeps a
+// joined stream's joypads plugged into the game (XERK-2365).
 func TestAgentCatchesUpPauseMissedWhileResubscribing(t *testing.T) {
 	client := &resubClient{lobbyClient: newLobbyClient(), subs: make(chan chan *sse.Event, 4)}
 	a, _, entry := joinedOnFreshSubscription(t, client, func() { client.leave(true) })
 	if got := client.stopCalls(); !slices.Equal(got, []string{wolfStreamID}) {
 		t.Errorf("StopSession calls %v, want [%s]", got, wolfStreamID)
 	}
-	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("device of the missed-paused stream kept: %v", err)
+	if _, err := os.Stat(entry); err != nil {
+		t.Errorf("device of the missed-paused stream dropped (Wolf keeps a joined stream's joypads): %v", err)
 	}
 	wantForgotten(t, a)
 }
@@ -746,8 +787,8 @@ func TestAgentCatchUpSparesResumeReusingID(t *testing.T) {
 	if got := client.stopCalls(); len(got) != 0 {
 		t.Errorf("StopSession calls %v: stopped the resumed stream", got)
 	}
-	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("device of the ended stream kept: %v", err)
+	if _, err := os.Stat(entry); err != nil {
+		t.Errorf("device of the ended stream dropped (Wolf keeps a joined stream's joypads): %v", err)
 	}
 	wantForgotten(t, a)
 }
@@ -776,15 +817,15 @@ func TestAgentCatchUpRetriesFailedStop(t *testing.T) {
 }
 
 // A stream Wolf stopped while the event stream was down is no longer listed:
-// nothing to stop, but its devices are gone.
+// nothing to stop, and its joypads are still in the game (XERK-2365).
 func TestAgentCatchesUpStopMissedWhileResubscribing(t *testing.T) {
 	client := &resubClient{lobbyClient: newLobbyClient(), subs: make(chan chan *sse.Event, 4)}
 	a, _, entry := joinedOnFreshSubscription(t, client, func() { client.leave(false) })
 	if got := client.stopCalls(); len(got) != 0 {
 		t.Errorf("StopSession calls %v for a stream Wolf no longer lists", got)
 	}
-	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("device of the missed-stopped stream kept: %v", err)
+	if _, err := os.Stat(entry); err != nil {
+		t.Errorf("device of the missed-stopped stream dropped (Wolf keeps a joined stream's joypads): %v", err)
 	}
 	wantForgotten(t, a)
 }
@@ -832,9 +873,23 @@ func TestAgentJoinsStreamStartedWhileResubscribing(t *testing.T) {
 	sendOn(ch, wolfapi.RTPVideoPingEventType, `{}`)
 	sendOn(ch, wolfapi.RTPAudioPingEventType, `{}`)
 	client.wantJoin(t)
-	sendOn(ch, "Done", "")
-	if s, k := a.lobby.joinedStream(); s != wolfStreamID || k != "resumed" {
-		t.Errorf("joined stream %q key %q, want %s key resumed", s, k, wolfStreamID)
+	waitJoined(t, a, wolfStreamID, "resumed")
+}
+
+// waitJoined waits for the lobby to record stream (with key) as joined. The
+// join is recorded on its own goroutine after JoinLobby returns, so seeing the
+// call (wantJoin) or an unbuffered "Done" does not mean it is recorded yet.
+func waitJoined(t *testing.T, a *Agent, stream, key string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		s, k := a.lobby.joinedStream()
+		if s == stream && k == key {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("joined stream %q key %q, want %s key %s", s, k, stream, key)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -918,7 +973,7 @@ func TestAgentCatchesUpPauseOfStreamNotYetJoined(t *testing.T) {
 		t.Errorf("StopSession calls %v, want [%s]", got, wolfStreamID)
 	}
 	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("device of the missed-paused stream kept: %v", err)
+		t.Errorf("device of the missed-paused stream kept, though it never joined: %v", err)
 	}
 	// Its pings, had any come, no longer join it.
 	sendOn(ch, wolfapi.RTPVideoPingEventType, `{}`)
@@ -962,8 +1017,8 @@ func TestAgentCatchUpSparesLiveStreamSharingPausedID(t *testing.T) {
 }
 
 // A joined stream paused and resumed under its ID during the outage: the
-// paused entry is spared (the resume shares its ID), but the joined stream
-// is over, so its devices go.
+// paused entry is spared (the resume shares its ID), and the joined stream
+// is over; its joypads stay, for the resume to take over (XERK-2365).
 func TestAgentCatchUpEndsJoinedStreamResumedUnderItsID(t *testing.T) {
 	client := &resubClient{lobbyClient: newLobbyClient(), subs: make(chan chan *sse.Event, 4)}
 	a, _, entry := joinedOnFreshSubscription(t, client, func() {
@@ -978,8 +1033,8 @@ func TestAgentCatchUpEndsJoinedStreamResumedUnderItsID(t *testing.T) {
 	if got := client.stopCalls(); len(got) != 0 {
 		t.Errorf("StopSession calls %v: stopped the resumed stream's ID", got)
 	}
-	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("device of the ended stream kept: %v", err)
+	if _, err := os.Stat(entry); err != nil {
+		t.Errorf("device of the ended stream dropped (Wolf keeps a joined stream's joypads): %v", err)
 	}
 	if s, k := a.lobby.joinedStream(); s != "" {
 		t.Errorf("joined stream %q key %q after catching up its end, want none", s, k)
@@ -1008,8 +1063,8 @@ func TestAgentCatchUpKeepsJoinedStreamSharingPausedID(t *testing.T) {
 	close(ch)
 	ch = <-client.subs
 	sendOn(ch, "Done", "")
-	if _, err := os.Stat(entry); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("device of the stream stopped in the second outage kept: %v", err)
+	if _, err := os.Stat(entry); err != nil {
+		t.Errorf("device of the stream stopped in the second outage dropped (Wolf keeps a joined stream's joypads): %v", err)
 	}
 }
 
@@ -1078,5 +1133,47 @@ func waitLobbyState(t *testing.T, a *Agent, state lobbyJoinState) {
 			t.Fatalf("lobby joiner state %d, want %d", got, state)
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+// A joined stream whose AudioSession carried no AES key is matched by ID
+// alone: while Wolf still lists it, the catch-up must not take it for ended.
+func TestAgentCatchUpKeepsJoinedStreamWithoutKey(t *testing.T) {
+	client := &resubClient{lobbyClient: newLobbyClient(), subs: make(chan chan *sse.Event, 4)}
+	a := hotplugAgent(t, client)
+	a.lobby.settle = 0
+	a.minResubscribeDelay = time.Millisecond
+	go a.Run(t.Context())
+	ch := <-client.subs
+	sendOn(ch, wolfapi.VideoSessionEventType, `{"session_id":"`+wolfStreamID+`"}`)
+	sendOn(ch, wolfapi.AudioSessionEventType, `{"session_id":"`+wolfStreamID+`"}`)
+	sendOn(ch, wolfapi.RTPVideoPingEventType, `{}`)
+	sendOn(ch, wolfapi.RTPAudioPingEventType, `{}`)
+	client.wantJoin(t)
+	client.mu.Lock()
+	client.listed = []wolfapi.Session{{ClientID: wolfStreamID, AESKey: streamKey, State: wolfapi.SessionStreaming}}
+	client.mu.Unlock()
+	close(ch)
+	ch = <-client.subs
+	// Unbuffered: once taken, the catch-up before it is done.
+	sendOn(ch, "Done", "")
+	if s, _ := a.lobby.joinedStream(); s != wolfStreamID {
+		t.Errorf("joined stream %q after resubscribe, want %s still joined", s, wolfStreamID)
+	}
+}
+
+// reset starts a new stream from nothing: a previous stream's key, setup,
+// pings, join state and held unplugs must not carry over to it.
+func TestLobbyJoinerResetClearsStream(t *testing.T) {
+	j := &lobbyJoiner{
+		stream: "old", key: "k-old", video: true, audio: true, videoPing: true, audioPing: true,
+		state: lobbyJoinDone, attempts: 2, held: []wolfapi.UnplugDeviceEvent{{SessionID: "old"}},
+	}
+	ticket := j.ticket
+	j.reset("new")
+	want := lobbyJoiner{stream: "new", state: lobbyJoinWaiting, ticket: ticket + 1}
+	if j.stream != want.stream || j.key != "" || j.video || j.audio || j.videoPing || j.audioPing ||
+		j.state != want.state || j.attempts != 0 || j.held != nil || j.ticket != want.ticket {
+		t.Errorf("after reset: %+v, want only stream %q and a new ticket", j, want.stream)
 	}
 }

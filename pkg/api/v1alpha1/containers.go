@@ -17,10 +17,20 @@ const (
 	PulseAudioContainerName = "pulseaudio"
 	// InitContainerName seeds Wolf's config; it opens no device nodes.
 	InitContainerName = "init"
-	// LoopbackShimContainerName copies Wolf's bind() shim; it opens no device
-	// nodes.
-	LoopbackShimContainerName = "wolf-loopback-shim"
 	// SteamRelinkContainerName repoints the Library's Steam links in a shared
 	// Steam home; it opens no device nodes.
 	SteamRelinkContainerName = "steam-relink"
+	// InputBridgeContainerName publishes device nodes into a user-namespaced
+	// App pod (pkg/inputbridge). It is privileged, so it needs no grant.
+	InputBridgeContainerName = "input-bridge"
+	// UdevRelayContainerName announces hotplugged devices in a user-namespaced
+	// App pod (pkg/inputbridge); it opens no device nodes.
+	UdevRelayContainerName = "udev-relay"
+	// VRAgentContainerName reports a native VR Session's headset state from
+	// the App's VR server over D-Bus (XERK-2668); it opens no device nodes.
+	VRAgentContainerName = "vr-agent"
+	// WheelWaitContainerName holds a native VR pod's App until its wheel
+	// helper has set up the pod's udev directory (XERK-2852); it opens no
+	// device nodes.
+	WheelWaitContainerName = "wheel-wait"
 )

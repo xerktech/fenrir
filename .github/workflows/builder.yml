@@ -91,6 +91,7 @@ jobs:
       fail-fast: false
       matrix:
         app:
+          - wolf-agent
           - moonlight-proxy
           - operator
           - nri-input
@@ -100,6 +101,9 @@ jobs:
             context: images/library
           - app: retroarch
             context: images/retroarch
+          # fclones for the game-library dedupe CronJob (XERK-2500).
+          - app: dedupe
+            context: images/dedupe
           # GOW Steam/Heroic plus NVIDIA's 32-bit driver libraries (XERK-1930).
           - app: steam
             context: images/gow-nvidia32
@@ -107,11 +111,21 @@ jobs:
           - app: heroic
             context: images/gow-nvidia32
             target: heroic
+          # Heroic's session image plus Xodus Nexus (Microsoft Store games).
+          - app: nexus
+            context: images/gow-nvidia32
+            target: nexus
+          # Heroic's session image plus Proton-CachyOS for one Battle.net game.
+          - app: battlenet
+            context: images/gow-nvidia32
+            target: battlenet
+          # The steam image plus WiVRn, xrizer and OpenComposite (VR, XERK-2663).
+          - app: vr
+            context: images/gow-nvidia32
+            target: vr
           # Go binary plus a C shim: repo-root context, own Dockerfile.
           - app: nri-nvenc-fix
             file: cmd/nri-nvenc-fix/Dockerfile
-          - app: wolf-agent
-            file: cmd/wolf-agent/Dockerfile
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -312,8 +326,11 @@ jobs:
           CHART_VERSION: ${{ steps.get_version.outputs.version }}
         run: |
           set -euo pipefail
-          chart_file=$(ls packaged/*.tgz | head -n1)
-          if [ -z "$chart_file" ]; then
+          # A glob, not `ls`: under pipefail a failed `ls` would exit before the message below.
+          # An unmatched glob stays literal, so the -f check catches it.
+          chart_files=(packaged/*.tgz)
+          chart_file=${chart_files[0]}
+          if [ ! -f "$chart_file" ]; then
             echo "No packaged chart found" >&2
             exit 1
           fi

@@ -15,6 +15,7 @@ import (
 	"image/png"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
@@ -75,14 +77,22 @@ type RESTServerOptions struct {
 	// Moonlight clients reach directly.
 	PinPage PinPageOptions
 
+	// VRFrontDoor serves the VR front door on its own listener (XERK-2808);
+	// off when VRFrontDoor.Port is 0. Its pairing codes are entered on the
+	// pairing page, so it needs PinPage too.
+	VRFrontDoor VRFrontDoorOptions
+
 	// shutdownTimeout bounds graceful shutdown; defaults to 5s. Overridden by
 	// tests.
 	shutdownTimeout time.Duration
+	// listen binds a server's address; defaults to TCP. Tests hand in
+	// listeners they bound first, so no other test can take the port meanwhile.
+	listen func(ctx context.Context, addr string) (net.Listener, error)
 }
 
 // BusyCheck reports whether something outside the Session count occupies the
 // host. It returns a human-readable reason when busy, "" when free.
-type BusyCheck func(ctx context.Context) (reason string, err error)
+type BusyCheck func(ctx context.Context, user *v1alpha1types.User) (reason string, err error)
 
 // ClientLaunchTimeout is how long moonlight-qt waits for /launch before giving
 // up on its own. LaunchTimeout must stay below it.
@@ -231,44 +241,68 @@ func (s *RESTServer) Run(ctx context.Context) error {
 		},
 	}
 
+	var vrServer *http.Server
+	var vr *vrFrontDoor
+	if s.VRFrontDoor.Port != 0 {
+		if s.PinPage.Port == 0 {
+			return errors.New("the VR front door needs the pairing page, where its codes are entered")
+		}
+		var err error
+		if vr, err = newVRFrontDoor(&s.VRFrontDoor, s.UserLister, &s.Cert); err != nil {
+			return err
+		}
+		vrServer = &http.Server{
+			// One address, never a wildcard: under hostNetwork that would
+			// listen on the node's loopback too.
+			Addr:              net.JoinHostPort(s.VRFrontDoor.Address, strconv.Itoa(s.VRFrontDoor.Port)),
+			Handler:           loggingMiddleware(vr.handler()),
+			TLSConfig:         vrTLSConfig(&s.Cert),
+			ReadHeaderTimeout: 10 * time.Second,
+			// No ReadTimeout: it would cancel a held confirm's context.
+			IdleTimeout: 2 * time.Minute,
+		}
+	}
+
 	var pinServer *http.Server
 	if s.PinPage.Port != 0 {
 		pinServer = &http.Server{
 			Addr:              fmt.Sprintf(":%d", s.PinPage.Port),
-			Handler:           loggingMiddleware(NewPinPageHandler(s.manager, s.UserLister, s.PinPage)),
+			Handler:           loggingMiddleware(newPinPageHandler(s.manager, s.UserLister, &s.PinPage, vr)),
 			ReadHeaderTimeout: 10 * time.Second,
 		}
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
+	listen := s.listen
+	if listen == nil {
+		listen = func(ctx context.Context, addr string) (net.Listener, error) {
+			return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
+		}
+	}
 	var error atomic.Pointer[error]
-	go func() {
+	serve := func(name string, srv *http.Server, useTLS bool) {
 		defer cancel()
-		klog.Infof("HTTP server listening on %s", server.Addr)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
-			klog.Errorf("HTTP Server failed: %s", err)
-			error.CompareAndSwap(nil, &err)
-		}
-	}()
-
-	go func() {
-		defer cancel()
-		klog.Infof("HTTPS server listening on %s", secureServer.Addr)
-		if err := secureServer.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
-			klog.Errorf("HTTPS Server failed: %s", err)
-			error.CompareAndSwap(nil, &err)
-		}
-	}()
-
-	if pinServer != nil {
-		go func() {
-			defer cancel()
-			klog.Infof("Pairing page listening on %s", pinServer.Addr)
-			if err := pinServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				klog.Errorf("Pairing page server failed: %s", err)
-				error.CompareAndSwap(nil, &err)
+		l, err := listen(ctx, srv.Addr)
+		if err == nil {
+			klog.Infof("%s listening on %s", name, srv.Addr)
+			if useTLS {
+				err = srv.ServeTLS(l, "", "")
+			} else {
+				err = srv.Serve(l)
 			}
-		}()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, context.Canceled) {
+			klog.Errorf("%s failed: %s", name, err)
+			error.CompareAndSwap(nil, &err)
+		}
+	}
+	go serve("HTTP server", server, false)
+	go serve("HTTPS server", secureServer, true)
+	if pinServer != nil {
+		go serve("Pairing page", pinServer, false)
+	}
+	if vrServer != nil {
+		go serve("VR front door", vrServer, true)
 	}
 
 	<-ctx.Done()
@@ -285,7 +319,7 @@ func (s *RESTServer) Run(ctx context.Context) error {
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancelShutdown()
 	var wg sync.WaitGroup
-	for _, srv := range []*http.Server{server, secureServer, pinServer} {
+	for _, srv := range []*http.Server{server, secureServer, pinServer, vrServer} {
 		if srv == nil {
 			continue
 		}
@@ -326,9 +360,7 @@ func (s *RESTServer) serverInfoHandler(w http.ResponseWriter, r *http.Request) {
 		user := user.(*v1alpha1types.User)
 
 		// Return SERVER_BUSY if there exists any pod with direwolf/user = <user>
-		pods, err := s.PodLister.List(labels.SelectorFromSet(labels.Set{
-			"direwolf/user": user.Name,
-		}))
+		pods, err := s.PodLister.List(moonlightPodsOf(user))
 		if err != nil {
 			writeErrorResponse(w, 500, fmt.Errorf("failed to list pods: %s", err))
 			return
@@ -353,7 +385,7 @@ func (s *RESTServer) serverInfoHandler(w http.ResponseWriter, r *http.Request) {
 			StatusCode: 200,
 		},
 		ServerInfo: ServerInfo{
-			Hostname:               "Direwolf",
+			Hostname:               ServerName,
 			AppVersion:             "7.1.431.-1",
 			GfeVersion:             "3.23.0.74",
 			UniqueID:               "dd7c60f6-4b88-4ef1-be07-eeec72f96080", // Does this matter?
@@ -456,6 +488,15 @@ func (s *RESTServer) unpairHandler(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// requestLibraryOwner is the library the request's paired User plays from
+// ("" the shared one, also for a request with no User).
+func requestLibraryOwner(r *http.Request) string {
+	if user, ok := r.Context().Value(userContextKey{}).(*v1alpha1types.User); ok {
+		return user.LibraryOwner()
+	}
+	return ""
+}
+
 func (s *RESTServer) appListHandler(w http.ResponseWriter, r *http.Request) {
 	apps, err := s.AppLister.List(nil)
 	if err != nil {
@@ -463,9 +504,10 @@ func (s *RESTServer) appListHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	owner := requestLibraryOwner(r)
 	appsList := make([]App, 0, len(apps))
 	for _, app := range apps {
-		if app.Spec.Hidden {
+		if app.Spec.Hidden || !v1alpha1types.AppVisibleTo(app, owner) {
 			continue
 		}
 		appsList = append(appsList, App{
@@ -473,9 +515,9 @@ func (s *RESTServer) appListHandler(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	if s.closeLibraryOffered() {
+	if s.closeLibraryOffered(owner) {
 		ctx, cancel := context.WithTimeout(r.Context(), libraryCallTimeout)
-		open, err := s.Library.Open(ctx)
+		open, err := s.Library.Open(ctx, owner)
 		cancel()
 		if err != nil {
 			// The games still list; only the tile is missing.
@@ -559,7 +601,7 @@ func (s *RESTServer) launchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if appID == strconv.Itoa(CloseLibraryAppID) && s.closeLibraryOffered() {
+	if appID == strconv.Itoa(CloseLibraryAppID) && s.closeLibraryOffered(requestLibraryOwner(r)) {
 		s.closeLibrary(w, r)
 		return
 	}
@@ -599,7 +641,7 @@ func (s *RESTServer) launchHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	app, err := s.getAppByID(appID)
+	app, err := s.getAppByID(appID, requestLibraryOwner(r))
 	if err != nil {
 		writeErrorResponse(w, 404, err)
 		return
@@ -627,7 +669,9 @@ func (s *RESTServer) launchHandler(w http.ResponseWriter, r *http.Request) {
 		// at the old pod. It is very likely to happen before operator syncs and
 		// can create session, but perhaps should still check after operator returns
 		// the session URL.
-		if stopErr := s.stopSessionsForUser(ctx, user, false); stopErr != nil && !k8serrors.IsNotFound(stopErr) {
+		// A VR Session too: one session per user, and both would run
+		// Steam in the same home.
+		if stopErr := s.stopSessionsForUser(ctx, user, false, false); stopErr != nil && !k8serrors.IsNotFound(stopErr) {
 			return nil, fmt.Errorf("failed to stop existing sessions: %w", stopErr)
 		}
 
@@ -668,6 +712,7 @@ func (s *RESTServer) launchHandler(w http.ResponseWriter, r *http.Request) {
 						AESIV:              rikeyID,
 						AESKey:             rikey,
 						SurroundAudioFlags: surroundFlags,
+						EncryptedRTSP:      clientSupportsEncryptedRTSP(r),
 						VideoWidth:         width,
 						VideoHeight:        height,
 						VideoRefreshRate:   refreshRate,
@@ -803,7 +848,7 @@ func (s *RESTServer) createSession(ctx context.Context, user *v1alpha1types.User
 	s.drainCleanups(ctx)
 
 	if s.BusyCheck != nil {
-		reason, err := s.BusyCheck(ctx)
+		reason, err := s.BusyCheck(ctx, user)
 		if err != nil {
 			return nil, "", fmt.Errorf("busy check failed: %w", err)
 		}
@@ -841,7 +886,7 @@ func (s *RESTServer) createSession(ctx context.Context, user *v1alpha1types.User
 	// Library) may have started between the first check and the Create.
 	// It checks for Sessions after creating itself, so whichever side looks
 	// second sees the other. Backing out goes through onCreateError.
-	reason, err := s.BusyCheck(ctx)
+	reason, err := s.BusyCheck(ctx, user)
 	if err != nil || reason != "" {
 		createFailed = true
 		if err != nil {
@@ -928,13 +973,21 @@ func streamRefusal(session *v1alpha1types.Session) *streamRefusedError {
 	return &streamRefusedError{message: cond.Message, generation: cond.ObservedGeneration}
 }
 
-// closeLibrary answers a launch of the "Close Library" tile. Any paired user
-// may close it: the Library is one shared desktop, and while it runs nobody
-// can play. Nothing streams, so the answer is always a message.
+// closeLibrary answers a launch of the "Close Library" tile: it closes the
+// Library of the library the user plays from. Any paired user of the shared
+// library may close its Library: one shared desktop, and while it runs none of
+// them can play. Nothing streams, so the answer is always a message.
 func (s *RESTServer) closeLibrary(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), libraryCallTimeout)
 	defer cancel()
-	closing, err := s.Library.Close(ctx)
+	var closing bool
+	var err error
+	if pairing, ok := r.Context().Value(pairingContextKey{}).(*v1alpha1types.Pairing); ok {
+		closing, err = s.Library.Close(ctx, requestLibraryOwner(r), pairing.Name)
+	} else {
+		// Only a paired client reaches /launch; the close is recorded on its Pairing.
+		err = errors.New("no Pairing on the request")
+	}
 	message := libraryNotOpenMessage
 	switch {
 	case err != nil:
@@ -951,14 +1004,27 @@ func (s *RESTServer) closeLibrary(w http.ResponseWriter, r *http.Request) {
 	sendXMLWithHTTPStatus(w, http.StatusOK, Response{StatusCode: libraryClosingStatusCode, StatusMessage: message})
 }
 
-// closeLibraryOffered reports whether the "Close Library" tile exists: a
-// Library is configured, and no App claims its ID.
-func (s *RESTServer) closeLibraryOffered() bool {
+// closeLibraryOffered reports whether the "Close Library" tile exists for a
+// User of owner's library: a Library is configured, and no App they can see
+// claims its ID.
+func (s *RESTServer) closeLibraryOffered(owner string) bool {
 	if s.Library == nil {
 		return false
 	}
-	_, err := s.getAppByID(strconv.Itoa(CloseLibraryAppID))
+	_, err := s.getAppByID(strconv.Itoa(CloseLibraryAppID), owner)
 	return err != nil
+}
+
+// clientSupportsEncryptedRTSP reports whether the Moonlight client can speak
+// Sunshine's encrypted RTSP: it sends corever>=1 on /launch and /resume.
+func clientSupportsEncryptedRTSP(r *http.Request) bool {
+	// Digits only, as Wolf parses it: Atoi alone would also take "+1".
+	value := r.URL.Query().Get("corever")
+	if strings.HasPrefix(value, "+") {
+		return false
+	}
+	corever, err := strconv.Atoi(value)
+	return err == nil && corever >= 1
 }
 
 func busyResponse(reason string) Response {
@@ -1026,7 +1092,8 @@ func (s *RESTServer) resumeHandler(w http.ResponseWriter, r *http.Request) {
 	var session *v1alpha1types.Session
 	for i := range sessions.Items {
 		candidate := &sessions.Items[i]
-		if candidate.DeletionTimestamp == nil &&
+		// A VR-mode Session has no Moonlight stream to resume.
+		if candidate.DeletionTimestamp == nil && !candidate.Spec.IsVR() &&
 			(session == nil || session.CreationTimestamp.Before(&candidate.CreationTimestamp)) {
 			session = candidate
 		}
@@ -1051,6 +1118,7 @@ func (s *RESTServer) resumeHandler(w http.ResponseWriter, r *http.Request) {
 		live.Spec.Config.AESKey = rikey
 		live.Spec.Config.AESIV = rikeyID
 		live.Spec.Config.ClientIP = clientIP
+		live.Spec.Config.EncryptedRTSP = clientSupportsEncryptedRTSP(r)
 		updated, updateErr := s.SessionClient.Update(ctx, live, metav1.UpdateOptions{FieldManager: "direwolf-resume"})
 		if k8serrors.IsNotFound(updateErr) {
 			return &streamRefusedError{message: sessionEndedMessage}
@@ -1122,7 +1190,9 @@ func (s *RESTServer) cancelHandler(w http.ResponseWriter, r *http.Request) {
 	// Detached from r.Context(): finish the cancel even if the client hangs up.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), launchSlotTimeout)
 	defer cancel()
-	err := s.stopSessionsForUser(ctx, user, true)
+	// Moonlight's quit stops only what Moonlight shows: never a native VR
+	// session, which serverinfo leaves out and the headset user still plays.
+	err := s.stopSessionsForUser(ctx, user, true, true)
 	if err != nil && !k8serrors.IsNotFound(err) {
 		writeErrorResponse(w, 500, fmt.Errorf("failed to cancel session: %s", err))
 		return
@@ -1130,7 +1200,18 @@ func (s *RESTServer) cancelHandler(w http.ResponseWriter, r *http.Request) {
 	sendXML(w, CancelResponse{Response: Response{StatusCode: 200}, Cancel: 1})
 }
 
-func (s *RESTServer) stopSessionsForUser(ctx context.Context, user *v1alpha1types.User, shouldWait bool) error {
+// moonlightPodsOf selects user's session pods but native VR ones.
+func moonlightPodsOf(user *v1alpha1types.User) labels.Selector {
+	notVR, err := labels.NewRequirement(v1alpha1types.SessionModeLabel, selection.NotEquals, []string{v1alpha1types.SessionModeVR})
+	if err != nil {
+		panic(err) // constant input
+	}
+	return labels.SelectorFromSet(labels.Set{"direwolf/user": user.Name}).Add(*notVR)
+}
+
+// stopSessionsForUser deletes user's Sessions (with moonlightOnly, all but
+// native VR ones) and, with shouldWait, waits for the pods of those to go.
+func (s *RESTServer) stopSessionsForUser(ctx context.Context, user *v1alpha1types.User, shouldWait, moonlightOnly bool) error {
 	// Live List, not the informer: a Session this user created moments ago
 	// (a quick relaunch) may not be cached yet and would be left running.
 	sessions, err := s.SessionClient.List(ctx, metav1.ListOptions{
@@ -1142,6 +1223,9 @@ func (s *RESTServer) stopSessionsForUser(ctx context.Context, user *v1alpha1type
 
 	didDelete := false
 	for _, session := range sessions.Items {
+		if moonlightOnly && session.Spec.IsVR() {
+			continue
+		}
 		delErr := s.SessionClient.Delete(ctx, session.Name, metav1.DeleteOptions{})
 		if k8serrors.IsNotFound(delErr) {
 			// Deleted by someone else since the List: still stop the rest.
@@ -1163,11 +1247,13 @@ func (s *RESTServer) stopSessionsForUser(ctx context.Context, user *v1alpha1type
 	if shouldWait {
 		// Wait for pods to be cleaned up
 		err = wait.PollUntilContextTimeout(ctx, 250*time.Millisecond, 25*time.Second, true, func(context.Context) (bool, error) {
-			pods, err := s.PodLister.List(labels.SelectorFromSet(labels.Set{
-				"direwolf/user": user.Name,
-			}))
-			if err != nil {
-				return false, err
+			selector := labels.SelectorFromSet(labels.Set{"direwolf/user": user.Name})
+			if moonlightOnly {
+				selector = moonlightPodsOf(user)
+			}
+			pods, listErr := s.PodLister.List(selector)
+			if listErr != nil {
+				return false, fmt.Errorf("listing pods: %w", listErr)
 			}
 			return len(pods) == 0, nil
 		})
@@ -1189,24 +1275,29 @@ func (s *RESTServer) appAssetHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	app, err := s.getAppByID(appID)
+	app, err := s.getAppByID(appID, requestLibraryOwner(r))
 	if err != nil {
 		writeAssetError(w, 404, fmt.Errorf("app not found: %w", err))
 		return
 	}
 
-	// Encoded before any header is written, so a failure is an error status
-	// rather than a 200 with an empty body, and Content-Length is really sent.
+	writeBoxArt(w, app)
+}
+
+// writeBoxArt answers with app's cover as box-art-sized PNG. It is encoded
+// before any header is written, so a failure is an error status rather than
+// a 200 with an empty body, and Content-Length is really sent.
+func writeBoxArt(w http.ResponseWriter, app *v1alpha1types.App) {
 	img, err := decodeAppAsset(app.Spec.AppAssetWebP)
 	if err != nil {
-		writeAssetError(w, http.StatusInternalServerError, fmt.Errorf("decode app asset for %s: %w", appID, err))
+		writeAssetError(w, http.StatusInternalServerError, fmt.Errorf("decode app asset for %s: %w", app.Name, err))
 		return
 	}
 
 	pngData := new(bytes.Buffer)
 	encoder := png.Encoder{CompressionLevel: png.BestSpeed}
 	if err = encoder.Encode(pngData, fitBoxArt(img)); err != nil {
-		writeAssetError(w, http.StatusInternalServerError, fmt.Errorf("encode app asset for %s: %w", appID, err))
+		writeAssetError(w, http.StatusInternalServerError, fmt.Errorf("encode app asset for %s: %w", app.Name, err))
 		return
 	}
 
@@ -1217,7 +1308,7 @@ func (s *RESTServer) appAssetHandler(w http.ResponseWriter, r *http.Request) {
 		klog.Infof("Failed to write png: %s", err)
 		return
 	}
-	klog.Infof("Sent app asset for %s", appID)
+	klog.Infof("Sent app asset for %s", app.Name)
 }
 
 // Box art is shown at a few hundred pixels, so a cover is served no larger
@@ -1508,7 +1599,9 @@ func (s *RESTServer) authenticatedMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func (s *RESTServer) getAppByID(appID string) (*v1alpha1types.App, error) {
+// getAppByID is the App with Moonlight ID appID a User of owner's library can
+// see. Two Users' own copies of a catalogued game share its ID.
+func (s *RESTServer) getAppByID(appID, owner string) (*v1alpha1types.App, error) {
 	intParsedAppID, err := strconv.Atoi(appID)
 	if err != nil {
 		return nil, fmt.Errorf("app id must be an integer")
@@ -1521,7 +1614,7 @@ func (s *RESTServer) getAppByID(appID string) (*v1alpha1types.App, error) {
 
 	// A hidden App is not in the app list, so it can't be launched either.
 	for _, app := range apps {
-		if app.Spec.ID == intParsedAppID && !app.Spec.Hidden {
+		if app.Spec.ID == intParsedAppID && !app.Spec.Hidden && v1alpha1types.AppVisibleTo(app, owner) {
 			return app, nil
 		}
 	}

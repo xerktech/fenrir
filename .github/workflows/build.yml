@@ -19,6 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         app:
+          - wolf-agent
           - moonlight-proxy
           - operator
           - nri-input
@@ -28,6 +29,9 @@ jobs:
             context: images/library
           - app: retroarch
             context: images/retroarch
+          # fclones for the game-library dedupe CronJob (XERK-2500).
+          - app: dedupe
+            context: images/dedupe
           # GOW Steam/Heroic plus NVIDIA's 32-bit driver libraries (XERK-1930).
           - app: steam
             context: images/gow-nvidia32
@@ -35,11 +39,21 @@ jobs:
           - app: heroic
             context: images/gow-nvidia32
             target: heroic
+          # Heroic's session image plus Xodus Nexus (Microsoft Store games).
+          - app: nexus
+            context: images/gow-nvidia32
+            target: nexus
+          # Heroic's session image plus Proton-CachyOS for one Battle.net game.
+          - app: battlenet
+            context: images/gow-nvidia32
+            target: battlenet
+          # The steam image plus WiVRn, xrizer and OpenComposite (VR, XERK-2663).
+          - app: vr
+            context: images/gow-nvidia32
+            target: vr
           # Go binary plus a C shim: repo-root context, own Dockerfile.
           - app: nri-nvenc-fix
             file: cmd/nri-nvenc-fix/Dockerfile
-          - app: wolf-agent
-            file: cmd/wolf-agent/Dockerfile
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -88,9 +102,37 @@ jobs:
         run: helm lint --strict charts/direwolf-operator
 
       # helm template defaults to a Kubernetes version below the chart's
-      # kubeVersion floor (>=1.28), so it has to be stated.
+      # kubeVersion floor (>=1.36), so it has to be stated. Provisioning set,
+      # so its wiring is checked (charts/provisioning_test.go).
       - name: Render chart
-        run: helm template direwolf charts/direwolf-operator --include-crds --kube-version 1.36.0 > "$RUNNER_TEMP/chart.yaml"
+        run: >-
+          helm template direwolf charts/direwolf-operator --include-crds --kube-version 1.36.0
+          --set provisioning.group=k8x-games
+          --set provisioning.home.storageClassName=local-path
+          --set provisioning.games.storageClassName=local-path
+          --set provisioning.libraryURL=https://library.example.com/
+          --set-json 'provisioning.userTemplate={"resources":{"limits":{"cpu":"8"}}}'
+          --set-json 'provisioning.allowedUsers=["alice","Bob"]'
+          > "$RUNNER_TEMP/chart.yaml"
+
+      # Each must fail the render: the operator would crash-loop on it
+      # (UserNameFor refuses it, or two names map to one User).
+      - name: Reject bad allowedUsers
+        run: |
+          for users in '["QA.Allowed"]' '["a,b"]' '["-bob"]' '["\u212abob"]' '["\u0130bob"]' \
+            '["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]' '[1]' '["Bob","bob"]'; do
+            if helm template direwolf charts/direwolf-operator --kube-version 1.36.0 \
+              --set provisioning.group=g --set provisioning.libraryURL=https://l.example/ \
+              --set provisioning.home.storageClassName=x --set provisioning.games.storageClassName=x \
+              --set-json "provisioning.allowedUsers=$users" >/dev/null 2>&1; then
+              echo "::error::allowedUsers $users rendered"; exit 1
+            fi
+          done
+          # Same flags, a good list: the loop above failed for its names alone.
+          helm template direwolf charts/direwolf-operator --kube-version 1.36.0 \
+            --set provisioning.group=g --set provisioning.libraryURL=https://l.example/ \
+            --set provisioning.home.storageClassName=x --set provisioning.games.storageClassName=x \
+            --set-json 'provisioning.allowedUsers=["alice","Bob"]' >/dev/null
 
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
@@ -99,7 +141,7 @@ jobs:
       # Checks on what the chart renders, e.g. moonlight-proxy's RBAC scope.
       # They skip without the manifest, so they only really run here.
       - name: Test rendered chart
-        run: DIREWOLF_CHART_MANIFEST="$RUNNER_TEMP/chart.yaml" go test -count=1 ./charts/
+        run: DIREWOLF_CHART_MANIFEST="$RUNNER_TEMP/chart.yaml" DIREWOLF_CHART_PROVISIONING=1 go test -count=1 ./charts/
 
       - name: Package chart
         run: helm package charts/direwolf-operator -d packaged
