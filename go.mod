@@ -1,6 +1,6 @@
 module games-on-whales.github.io/direwolf
 
-go 1.26.9
+go 1.26.12
 
 require (
 	github.com/containerd/nri v0.12.3
