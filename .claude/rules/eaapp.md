@@ -1,0 +1,95 @@
+---
+paths:
+  - images/library/**
+  - images/gow-nvidia32/**
+  - pkg/controllers/catalogue*.go
+---
+
+# EA app (XERK-4872 epic; from the XERK-4873 hand-run spike, talos04, 2026-12-19)
+
+Run in a scratch pod of the Library image (`library:main@sha256:3e82d839…`, emptyDir home), EA app
+13.847.2.6362, Proton `cachyos-11.0-20261005-slr`. Everything here was seen before sign-in: no
+EA account was available to the session. "Open" lists what still needs one.
+
+## Installer
+
+- `https://origin-a.akamaihd.net/EA-Desktop-Client-Download/installer-releases/EAappInstaller.exe`
+  is a 2 MB WiX Burn bundle (PE32) at an unversioned URL: its bytes change with every EA release
+  (Last-Modified 2026-12-17 at the spike). A sha256 pin in a Dockerfile breaks the build then;
+  bump it like Battle.net's setup.
+  - It downloads the client MSI from a versioned URL in the same folder
+    (`EAapp-13.847.2.6362-17256488.msi`, 263 MB). Burn checks a payload against the hash the
+    bundle carries (WiX behaviour, not measured here), so pinning the bundle pins the MSI.
+  - `msiexec /i <that MSI> /qn`, with or without the bundle's properties (in its Burn log),
+    installed nothing under Wine, twice. Install through the bundle.
+- `EAappInstaller.exe /quiet /norestart` installs with no window and starts the client
+  (`EAX_LAUNCH_CLIENT` defaults to 1). The clicked "Let's go" path took ~2 minutes.
+- Burn's log: `AppData\Local\Temp\EA_app_<timestamp>.log` in the prefix.
+- The client is 64-bit (`EADesktop.exe` PE32+); the bundle and the VC++ redists it installs
+  (2010–2022, x86 and x64) are 32-bit too, so both Wine sides are needed.
+- Layout: `C:\Program Files\Electronic Arts\EA Desktop\<version>\EA Desktop\*.exe`.
+  `...\EA Desktop\EA Desktop\` is a Windows directory link to the versioned folder; Wine
+  follows it (the URL handler and the service start from it), but on Linux it is an empty
+  directory named `EA Desktop?`. Linux-side scripts must use the versioned path.
+
+## Running it under Proton
+
+- `proton run` as for Battle.net (`battlenet.md`): `STEAM_COMPAT_DATA_PATH` (spike prefix
+  `~/.local/share/eaapp`), `STEAM_COMPAT_CLIENT_INSTALL_PATH`. Without umu's `GAMEID`
+  protonfixes skips every fix, so the image applies them by hand.
+- Carried from Battle.net, not re-measured here: `PROTON_USE_XALIA=0`, `PROTON_FSR4_UPGRADE=0`,
+  `UseTakeFocus=N`. With Xalia off, the client idled at ~6% of a core on the sign-in page.
+- Hardware acceleration: none needed. The CEF sign-in page rendered on the GPU-less pod with
+  no setting changed (unlike Battle.net, which renders black).
+- i386 libs: labels rendered; the Library image now has the i386 set Battle.net needed.
+- Keyboard from Selkies into the sign-in page is untested (xdotool's XTEST clicks worked).
+- labwc maximizes the installer and client windows; both still drew correctly at 1024x768.
+
+## Starting, duplicates and launching
+
+- A second `proton run EADesktop.exe` while one runs starts no second client: it hands off
+  and its `proton run` returns.
+- `EALauncher.exe "origin2://game/launch?offerIds=<offer>"` (the registered `origin2:` handler)
+  reaches the client as an external action: `Received external action, type:[GameLaunch]` in
+  `ProgramData\EA Desktop\Logs\EADesktop.log`.
+  - Sent to a running client, it is queued there.
+  - Cold, it starts `EALaunchHelper.exe`, which starts the client as
+    `EADesktop.exe -updater_call -ls=LaunchHelper -gameSdkPort=3216 -silent` and the action
+    still arrives (Battle.net instead drops a cold `--exec`). The window still shows to sign in.
+  - `EALaunchHelper.exe` stays running after the action is delivered.
+  - Whether repeated sends start a second game copy: open (needs an installed game).
+- `link2ea:` is registered too (`Link2EA.exe`, Steam's EA-game bridge); not needed here.
+- Killing `EABackgroundService.exe` is undone: the client logs "Relaunching BGS after
+  disconnect" and starts it again. Killing `EALocalHostSvc.exe` was not undone within 20s.
+
+## Loopback listeners (requireAppPod)
+
+- `127.0.0.1:3215` — `EALocalHostSvc.exe`, HTTP (`404` at `/`); falls back to `4215` when taken.
+- `127.0.0.1:3216` — `EADesktop.exe`'s Origin SDK (LSX) server: games talk to the client here.
+  Fixed: a second client on the same loopback logs `LSX server failed to listen to port 3216`
+  (`ErrorLsxPortCouldNotBind`) and has no game SDK.
+- `127.0.0.1:3217` — `EADesktop.exe`; gone when it exits. Purpose unprobed.
+- `EABackgroundService.exe` has no TCP listener (its `BackgroundServicePort=2147483648` in
+  `ProgramData\EA Desktop\backgroundservice.ini` is an IPC id). No UDP listeners.
+- All show as `wineserver` in `ss -p`.
+- So an EA App must set `spec.requireAppPod: true`: on the hostNetwork session pod these are
+  the node's loopback, two sessions collide on 3216, and any node process reaches them.
+- Listeners after sign-in and while a game runs: open.
+
+## Files in the prefix
+
+- `ProgramData\EA Desktop\machine.ini` — `machine.downloadinplacedir` (default
+  `C:\Program Files\EA Games\`, in the home, which `steam-backup-saves` copies hourly).
+  The bundle takes it as `EAX_DOWNLOAD_IN_PLACE_DIR`; whether `/quiet
+  EAX_DOWNLOAD_IN_PLACE_DIR=Z:\games\eaapp\` sets it is open.
+- Logs: `ProgramData\EA Desktop\Logs\` (EADesktop, EALauncher, EALaunchHelper, EALocalHostSvc,
+  EABackgroundService, cef). They hold telemetry; treat them as private.
+- Per user: `AppData\Local\Electronic Arts\EA Desktop\` (CEF, OfflineCache, cloudsync).
+
+## Open (needs an EA Play account; XERK-4900)
+
+- Sign-in token location and whether "Keep me signed in" (checked by default) survives a
+  restart. Never print it.
+- Installed-games record (file + format) for the catalogue scan, and SWBF2's offer id.
+- SWBF2 install to `Z:\games\eaapp\`, launch by offer id, anti-cheat, whether it runs under
+  Wine, and whether the Wolf pad reaches it in an App-pod session.

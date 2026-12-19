@@ -19,6 +19,13 @@ Pitfalls from driving a hand-made App and the Library by `kubectl exec` (XERK-22
 - A Session ends `disconnect-grace-period` (10m) after the Moonlight client leaves; a game you
   started by hand is gone with it.
 
+- The real Library starts only from a user's page load. For work that needs no sign-in, run
+  the Library image (`LIBRARY_IMAGE` on the operator) as a bare pod in a scratch namespace
+  pinned to talos04 (toleration `nvidia.com/gpu`), emptyDir home: its desktop and autostarts
+  come up as usual, and nothing touches the shared home. Delete the namespace when done.
+  - A new namespace is labelled `xerktech.com/session=true`, and pods are refused until its
+    `session-cap` quota exists (seconds later): retry the create.
+
 ## Environments differ
 
 - Library pod (`direwolf-library`): Debian trixie, user `abc` (uid 1000), labwc on Wayland,
