@@ -45,7 +45,9 @@ case "$*" in
     echo $! >"$STUB_DIR/game.pid"
   fi
   # A wrapper that stays up, even past wineserver -k.
-  [ -n "${EXEC_STAYS_UP:-}" ] && exec sleep 600 ;;
+  [ -n "${EXEC_STAYS_UP:-}" ] && exec sleep 600
+  # One that ignores TERM as well.
+  [ -n "${EXEC_IGNORES_TERM:-}" ] && exec bash -c 'trap "" TERM; sleep 600 & wait; wait' ;;
 *)
   echo "client VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-} DXVK_STATE_CACHE_PATH=${DXVK_STATE_CACHE_PATH:-}" >>"$STUB_LOG"
   [ -n "${CLIENT_EXITS:-}" ] && exit 0
@@ -473,6 +475,14 @@ func TestLaunchBattlenetOutlivesStuckLaunchWrappers(t *testing.T) {
 	}
 }
 
+// Nor one that ignores TERM: it is killed, the session ends.
+func TestLaunchBattlenetKillsLaunchWrappersIgnoringTerm(t *testing.T) {
+	r := runLaunchBattlenet(t, true, []string{"wow"}, "GAME_SECONDS=3", "EXEC_IGNORES_TERM=1")
+	if r.code != 0 || !strings.Contains(r.out, "wow exited; stopping Battle.net") {
+		t.Fatalf("exit %d, want 0 after the game\n%s", r.code, r.out)
+	}
+}
+
 // Outside sway (gamescope, or no compositor), the launcher's own exit ends it.
 func TestLaunchBattlenetLeavesSwayAloneOutsideSway(t *testing.T) {
 	r := runLaunchBattlenet(t, false, []string{"wow"}, "SWAY_STOP_ON_APP_EXIT=")
@@ -605,7 +615,7 @@ func TestLaunchBattlenetRefusesUnknownProducts(t *testing.T) {
 func TestLaunchBattlenetRefusesBadTimings(t *testing.T) {
 	for _, env := range []string{"BATTLENET_LAUNCH_TIMEOUT=0", "BATTLENET_LAUNCH_TIMEOUT=$(id)",
 		"BATTLENET_RESEND_INTERVAL=-1", "BATTLENET_RESEND_INTERVAL=1.5", "BATTLENET_WEB_PORT=http",
-		"BATTLENET_READY_WAIT=0", "BATTLENET_SETTLE=-1"} {
+		"BATTLENET_READY_WAIT=0", "BATTLENET_SETTLE=-1", "BATTLENET_SETTLE=08", "BATTLENET_WEB_PORT=65536"} {
 		if r := runLaunchBattlenet(t, true, []string{"wow"}, env); r.code != 2 {
 			t.Errorf("%s: exit %d, want 2\n%s", env, r.code, r.out)
 		}
