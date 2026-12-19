@@ -299,3 +299,23 @@ func TestEAappKeepsMachineINIShape(t *testing.T) {
 		t.Errorf("machine.ini = %q, want %q", got, want)
 	}
 }
+
+// Every line keeps its own ending: a hand-edited CRLF file whose last line
+// ends in a bare LF loses no line, and a file with no final newline gets the
+// key on a line of its own.
+func TestEAappKeepsMixedLineEndings(t *testing.T) {
+	for in, tmpl := range map[string]string{
+		"a=1\r\nb=2\n": "a=1\r\nb=2\nmachine.downloadinplacedir=DIR\r\n",
+		"a=1\r\nb=2":   "a=1\r\nb=2\r\nmachine.downloadinplacedir=DIR",
+		"a=1":          "a=1\nmachine.downloadinplacedir=DIR",
+		"":             "machine.downloadinplacedir=DIR\n",
+	} {
+		h := newEAappHost(t)
+		h.write(h.client("13.847.2.6362"), "")
+		h.write(h.machineINI(), in)
+		h.run(nil)
+		if got, want := h.read(h.machineINI()), strings.ReplaceAll(tmpl, "DIR", h.installDir()); got != want {
+			t.Errorf("machine.ini %q became %q, want %q", in, got, want)
+		}
+	}
+}

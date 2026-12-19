@@ -29,7 +29,8 @@ EA account was available to the session. "Open" lists what still needs one.
   - Seen live (XERK-4874 QA): the installer argument alone writes it; the client left the file
     alone at a cold start before sign-in. Whether it keeps or honours it once signed in: open.
   - Live `machine.ini` is `key=value` lines, LF, no BOM, no final newline; the editor keeps that
-    shape and splits on line breaks only. Tests: `TestEAappKeepsMachineINIShape`.
+    shape, splitting on LF only and keeping each line's own CR.
+    Tests: `TestEAappKeepsMachineINIShape`, `TestEAappKeepsMixedLineEndings`.
   - Only `--prepare` runs `wineserver -w`: a desktop start beside a running client would hang.
   - The menu icon is the installer's own 256px PNG (`wrestool`/`icotool`, as Battle.net's).
   - The Library pod is not host-networked (`TestLibraryEnsurePodStartsLibrary`), so the

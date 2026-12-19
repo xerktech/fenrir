@@ -62,23 +62,30 @@ except FileNotFoundError:
     raw = b""
 bom = raw.startswith(b"\xef\xbb\xbf")
 text = raw.decode("utf-8-sig")
-nl = "\r\n" if "\r\n" in text else "\n"
-# Split on line breaks only (str.splitlines also splits on U+2028 and the
-# like, which would rewrite other lines). EA writes no final newline.
-final_nl = text.endswith("\n")
-lines = text.split(nl)
-if final_nl or not text:
+# Split on LF only (str.splitlines also splits on U+2028 and the like, which
+# would rewrite other lines); each line keeps its own CR. EA writes LF and no
+# final newline.
+cr = "\r" if "\r\n" in text else ""
+lines = text.split("\n")
+final_nl = lines[-1] == ""
+if final_nl:
     lines.pop()
 for i, line in enumerate(lines):
     name, sep, value = line.partition("=")
     if sep and name.strip().lower() == key:
         if value.strip().lower() not in ("", default):
             sys.exit(0)
-        lines[i] = key + "=" + install_dir
+        lines[i] = key + "=" + install_dir + ("\r" if line.endswith("\r") else "")
         break
 else:
-    lines.append(key + "=" + install_dir)
-out = nl.join(lines) + (nl if final_nl or not text else "")
+    if lines and not final_nl:
+        # The last line gets the break it lacked, in the style of the file.
+        lines[-1] += cr
+        lines.append(key + "=" + install_dir)
+    else:
+        lines.append(key + "=" + install_dir + cr)
+        final_nl = True
+out = "\n".join(lines) + ("\n" if final_nl else "")
 with open(path + ".tmp", "wb") as f:
     f.write((b"\xef\xbb\xbf" if bom else b"") + out.encode("utf-8"))
 os.replace(path + ".tmp", path)
