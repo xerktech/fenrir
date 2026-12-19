@@ -46,8 +46,12 @@ case "$*" in
   fi
   # A wrapper that stays up, even past wineserver -k.
   [ -n "${EXEC_STAYS_UP:-}" ] && exec sleep 600
-  # One that ignores TERM as well.
-  [ -n "${EXEC_IGNORES_TERM:-}" ] && exec bash -c 'trap "" TERM; sleep 600 & wait; wait' ;;
+  # One that ignores TERM as well. One process, no children: an orphan left by
+  # the KILL would hold the test's output pipe open where no PID namespace
+  # reaps it (GitHub's runners refuse unprivileged user namespaces).
+  [ -n "${EXEC_IGNORES_TERM:-}" ] && exec python3 -c 'import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(600)' ;;
 *)
   echo "client VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-} DXVK_STATE_CACHE_PATH=${DXVK_STATE_CACHE_PATH:-}" >>"$STUB_LOG"
   [ -n "${CLIENT_EXITS:-}" ] && exit 0
