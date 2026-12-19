@@ -86,7 +86,7 @@ EA account was available to the session. "Open" lists what still needs one.
   EABackgroundService, cef). They hold telemetry; treat them as private.
 - Per user: `AppData\Local\Electronic Arts\EA Desktop\` (CEF, OfflineCache, cloudsync).
 
-## Open (needs an EA Play account; next child)
+## Open (needs an EA Play account; XERK-4900)
 
 - Sign-in token location and whether "Keep me signed in" (checked by default) survives a
   restart. Never print it.
