@@ -2,7 +2,6 @@ package library
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,41 +12,17 @@ const (
 	initEAapp = "root/etc/s6-overlay/s6-rc.d/init-eaapp/run"
 )
 
-// eaappHost is a desktop home, a games volume and a stub Proton whose
-// `run reg add` writes the value into the prefix's user.reg, as Wine does,
-// and whose run of the installer installs the client at $INSTALL_CLIENT.
-type eaappHost struct {
-	t                             *testing.T
-	dir, home, games, log, proton string
-}
+// eaappHost runs /usr/bin/eaapp against a stub Proton whose run of the
+// installer installs the client at $INSTALL_CLIENT.
+type eaappHost struct{ *protonHost }
 
 func newEAappHost(t *testing.T) *eaappHost {
 	t.Helper()
-	dir := t.TempDir()
-	h := &eaappHost{t: t, dir: dir, home: filepath.Join(dir, "home"),
-		games: filepath.Join(dir, "games", "eaapp"), log: filepath.Join(dir, "log"),
-		proton: filepath.Join(dir, "proton-cachyos")}
-	for _, d := range []string{filepath.Join(dir, "bin"), filepath.Join(h.proton, "files", "bin"), h.home, h.games} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeStub(t, filepath.Join(h.proton, "proton"), `printf '%s\n' "proton $* xalia=$PROTON_USE_XALIA fsr4=$PROTON_FSR4_UPGRADE client=$STEAM_COMPAT_CLIENT_INSTALL_PATH" >>"$LOG"
-[ -n "$PROTON_FAIL" ] && exit 1
-if [ "$2" = reg ]; then
-  mkdir -p "$STEAM_COMPAT_DATA_PATH/pfx"
-  case "$*" in
-  *UseTakeFocus*) echo '"UseTakeFocus"="N"' ;;
-  *ShowSystray*) echo '"ShowSystray"=dword:00000000' ;;
-  esac >>"$STEAM_COMPAT_DATA_PATH/pfx/user.reg"
-fi
-if [ "$2" = /opt/eaapp/EAappInstaller.exe ] && [ -n "$INSTALL_CLIENT" ]; then
+	return &eaappHost{newProtonHost(t, eaapp, "EAAPP_GAMES", "eaapp",
+		`if [ "$2" = /opt/eaapp/EAappInstaller.exe ] && [ -n "$INSTALL_CLIENT" ]; then
   mkdir -p "${INSTALL_CLIENT%/*}" && : >"$INSTALL_CLIENT"
-fi
-exit 0`)
-	writeStub(t, filepath.Join(h.proton, "files", "bin", "wineserver"), `echo "wineserver $* $WINEPREFIX" >>"$LOG"`)
-	writeStub(t, filepath.Join(dir, "bin", "pgrep"), `case "$*" in *Installer*) [ -n "$SETUP_RUNNING" ] ;; *) [ -n "$CLIENT_RUNNING" ] ;; esac`)
-	return h
+fi`,
+		`case "$*" in *Installer*) [ -n "$SETUP_RUNNING" ] ;; *) [ -n "$CLIENT_RUNNING" ] ;; esac`)}
 }
 
 func (h *eaappHost) prefix() string { return filepath.Join(h.home, ".local", "share", "eaapp") }
@@ -86,67 +61,12 @@ func (h *eaappHost) read(path string) string {
 	return string(b)
 }
 
-// run runs the real wrapper against the stub Proton and returns the calls,
-// failing the test if the wrapper fails.
-func (h *eaappHost) run(env []string, args ...string) string {
-	h.t.Helper()
-	calls, err := h.runErr(env, args...)
-	if err != nil {
-		h.t.Fatalf("eaapp: %v\n%s", err, calls)
-	}
-	return calls
-}
-
-func (h *eaappHost) runErr(env []string, args ...string) (string, error) {
-	t := h.t
-	t.Helper()
-	if err := os.WriteFile(h.log, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	src, err := os.ReadFile(eaapp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	patched := strings.ReplaceAll(string(src), "/opt/proton-cachyos", h.proton)
-	if patched == string(src) {
-		t.Fatal("eaapp no longer runs /opt/proton-cachyos")
-	}
-	script := filepath.Join(h.dir, "eaapp")
-	if err = os.WriteFile(script, []byte(patched), 0o600); err != nil { //nolint:gosec // script is under t.TempDir
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(t.Context(), "bash", append([]string{script}, args...)...) //nolint:gosec // the wrapper under test
-	cmd.Env = append([]string{
-		"PATH=" + filepath.Join(h.dir, "bin") + ":/usr/bin:/bin",
-		"HOME=" + h.home, "LOG=" + h.log, "EAAPP_GAMES=" + h.games,
-	}, env...)
-	out, runErr := cmd.CombinedOutput()
-	calls, err := os.ReadFile(h.log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(calls) + string(out), runErr
-}
-
 // --prepare creates the prefix with keyboard focus left to labwc and Wine's
 // standalone tray window off, waits for Wine to write it out, and does
 // nothing once that is done. With no client installed it writes no config.
 func TestEAappPrepareCreatesPrefixOnce(t *testing.T) {
 	h := newEAappHost(t)
-	calls := h.run(nil, "--prepare")
-	for _, want := range []string{
-		`proton run reg add HKCU\Software\Wine\X11 Driver /v UseTakeFocus /d N /f xalia=0 fsr4=0 client=` + filepath.Join(h.home, ".local", "share", "Steam"),
-		`proton run reg add HKCU\Software\Wine\Explorer /v ShowSystray /t REG_DWORD /d 0 /f`,
-		"wineserver -w " + filepath.Join(h.prefix(), "pfx"),
-		"prefix ready",
-	} {
-		if !strings.Contains(calls, want) {
-			t.Errorf("calls lack %q:\n%s", want, calls)
-		}
-	}
-	if calls = h.run(nil, "--prepare"); strings.Contains(calls, "proton") {
-		t.Errorf("a prepared prefix was prepared again:\n%s", calls)
-	}
+	h.prepareCreatesPrefixOnce(h.prefix())
 	if _, err := os.Stat(h.machineINI()); !os.IsNotExist(err) {
 		t.Errorf("--prepare wrote machine.ini with no client installed: %v", err)
 	}
@@ -284,26 +204,9 @@ func TestEAappLeavesRunningClientsConfig(t *testing.T) {
 	}
 }
 
-// runInitEAapp runs the oneshot with root's tools stubbed, the games volume
-// at games, and returns the stubs' calls.
 func runInitEAapp(t *testing.T, games string) string {
 	t.Helper()
-	dir := t.TempDir()
-	log := filepath.Join(dir, "log")
-	writeStub(t, filepath.Join(dir, "getent"), `echo "abc:x:1000:1000::/config:/bin/bash"`)
-	writeStub(t, filepath.Join(dir, "chown"), `echo "chown $*" >>"$LOG"`)
-	writeStub(t, filepath.Join(dir, "s6-setuidgid"), `echo "as $1 HOME=$HOME: $2 $3" >>"$LOG"; exit 3`)
-	cmd := exec.CommandContext(t.Context(), "bash", initEAapp)
-	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "LOG=" + log, "EAAPP_GAMES=" + games}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("init-eaapp must never fail (a failed oneshot hangs the pod): %v\n%s", err, out)
-	}
-	calls, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(calls) + string(out)
+	return runInitOneshot(t, initEAapp, "EAAPP_GAMES", games)
 }
 
 // The oneshot makes the game directory for the desktop user, then prepares
@@ -382,5 +285,17 @@ func TestEAappIconIsExtractedLogo(t *testing.T) {
 	}
 	if !strings.Contains(string(desktop), "\nExec=/usr/bin/eaapp\n") || !strings.Contains(string(desktop), "\nIcon="+icon+"\n") {
 		t.Errorf("eaapp.desktop does not run /usr/bin/eaapp with %s", icon)
+	}
+}
+
+// EA's own machine.ini (key=value, LF, no final newline, as QA saw it live)
+// keeps its shape, and a line break other than LF never splits a line.
+func TestEAappKeepsMachineINIShape(t *testing.T) {
+	h := newEAappHost(t)
+	h.write(h.client("13.847.2.6362"), "")
+	h.write(h.machineINI(), "machine.downloadinplacedir=C:\\Program Files\\EA Games\\\nmachine.note=a\u2028b")
+	h.run(nil)
+	if got, want := h.read(h.machineINI()), "machine.downloadinplacedir="+h.installDir()+"\nmachine.note=a\u2028b"; got != want {
+		t.Errorf("machine.ini = %q, want %q", got, want)
 	}
 }

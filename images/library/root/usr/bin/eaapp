@@ -63,7 +63,12 @@ except FileNotFoundError:
 bom = raw.startswith(b"\xef\xbb\xbf")
 text = raw.decode("utf-8-sig")
 nl = "\r\n" if "\r\n" in text else "\n"
-lines = text.splitlines()
+# Split on line breaks only (str.splitlines also splits on U+2028 and the
+# like, which would rewrite other lines). EA writes no final newline.
+final_nl = text.endswith("\n")
+lines = text.split(nl)
+if final_nl or not text:
+    lines.pop()
 for i, line in enumerate(lines):
     name, sep, value = line.partition("=")
     if sep and name.strip().lower() == key:
@@ -73,7 +78,7 @@ for i, line in enumerate(lines):
         break
 else:
     lines.append(key + "=" + install_dir)
-out = nl.join(lines) + nl
+out = nl.join(lines) + (nl if final_nl or not text else "")
 with open(path + ".tmp", "wb") as f:
     f.write((b"\xef\xbb\xbf" if bom else b"") + out.encode("utf-8"))
 os.replace(path + ".tmp", path)

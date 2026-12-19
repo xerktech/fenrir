@@ -16,7 +16,7 @@ EA account was available to the session. "Open" lists what still needs one.
 - `/usr/bin/eaapp` runs it with the image's `/opt/proton-cachyos` (Battle.net's pin) in the prefix
   `~/.local/share/eaapp`, only ever as abc. Tests: `images/library/eaapp_test.go` (stub Proton).
   - Its first start runs `/opt/eaapp/EAappInstaller.exe /quiet /norestart EAX_LAUNCH_CLIENT=0`
-    (no window for ~2 min), then starts the client itself: the client is held back so the
+    (no window; ~20s on talos04), then starts the client itself: the client is held back so the
     install folder is set before it first runs.
   - The client is found by its versioned folder (`sort -V`, newest), never through the
     `EA Desktop\EA Desktop` link. An installer that leaves none fails the start, naming its log.
@@ -26,7 +26,10 @@ EA account was available to the session. "Open" lists what still needs one.
   - Install folder: the installer gets `EAX_DOWNLOAD_IN_PLACE_DIR=Z:\games\eaapp\`, and
     `machine.downloadinplacedir` in `machine.ini` is set to it when absent or still EA's default
     (a folder picked in settings stays), by `--prepare` and by a start with no client running.
-    That the client keeps or honours either: unverified (needs a sign-in, XERK-4900).
+  - Seen live (XERK-4874 QA): the installer argument alone writes it; the client left the file
+    alone at a cold start before sign-in. Whether it keeps or honours it once signed in: open.
+  - Live `machine.ini` is `key=value` lines, LF, no BOM, no final newline; the editor keeps that
+    shape and splits on line breaks only. Tests: `TestEAappKeepsMachineINIShape`.
   - Only `--prepare` runs `wineserver -w`: a desktop start beside a running client would hang.
   - The menu icon is the installer's own 256px PNG (`wrestool`/`icotool`, as Battle.net's).
   - The Library pod is not host-networked (`TestLibraryEnsurePodStartsLibrary`), so the
@@ -101,8 +104,8 @@ EA account was available to the session. "Open" lists what still needs one.
 
 - `ProgramData\EA Desktop\machine.ini` — `machine.downloadinplacedir` (default
   `C:\Program Files\EA Games\`, in the home, which `steam-backup-saves` copies hourly).
-  The bundle takes it as `EAX_DOWNLOAD_IN_PLACE_DIR`; whether `/quiet
-  EAX_DOWNLOAD_IN_PLACE_DIR=Z:\games\eaapp\` sets it is open.
+  The bundle takes it as `EAX_DOWNLOAD_IN_PLACE_DIR`; `/quiet` with it set writes it
+  (QA, XERK-4874).
 - Logs: `ProgramData\EA Desktop\Logs\` (EADesktop, EALauncher, EALaunchHelper, EALocalHostSvc,
   EABackgroundService, cef). They hold telemetry; treat them as private.
 - Per user: `AppData\Local\Electronic Arts\EA Desktop\` (CEF, OfflineCache, cloudsync).
