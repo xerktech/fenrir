@@ -1,0 +1,157 @@
+#! /bin/bash
+
+# Starts the EA app (EA Play / EA games) under the image's pinned
+# Proton-CachyOS, in its own Wine prefix in the shared home; the first start
+# runs EA's installer instead (baked into the image, pinned by hash), then
+# starts the client. The EA app updates itself after that. Arguments go to
+# EADesktop.exe.
+#
+# `eaapp --prepare` (init-eaapp, as the desktop user, before the desktop
+# starts) only creates the prefix and applies the fixes below.
+#
+# Runs `proton run` directly, as /usr/bin/battlenet does: umu-run cannot make
+# its user namespace in the Library, and without umu's GAMEID protonfixes
+# applies nothing, so the fixes are applied here (XERK-4873, eaapp.md).
+
+PROTON=/opt/proton-cachyos/proton
+SETUP=/opt/eaapp/EAappInstaller.exe
+
+export STEAM_COMPAT_DATA_PATH="${EAAPP_PREFIX:-${HOME}/.local/share/eaapp}"
+# Proton copies Steam's client libraries into the prefix from here.
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="${HOME}/.local/share/Steam"
+# Xalia walks CEF's accessibility tree, costing CPU on the CPU-rendered Library.
+export PROTON_USE_XALIA=0
+# This Proton otherwise fetches AMD's FSR4 DLL (unpinned) into the prefix on every run.
+export PROTON_FSR4_UPGRADE=0
+
+pfx="${STEAM_COMPAT_DATA_PATH}/pfx"
+games="${EAAPP_GAMES:-/games/eaapp}"
+# The client lives in a versioned folder: `EA Desktop\EA Desktop` is a Windows
+# directory link that Linux sees as an empty directory.
+desktop="${pfx}/drive_c/Program Files/Electronic Arts/EA Desktop"
+machine_ini="${pfx}/drive_c/ProgramData/EA Desktop/machine.ini"
+
+# The newest installed client, by its version folder.
+client() {
+  local exe
+  exe="$(printf '%s\n' "${desktop}"/[0-9]*/"EA Desktop/EADesktop.exe" |
+    sort -V | tail -n 1)"
+  [ -f "${exe}" ] && printf '%s\n' "${exe}"
+}
+
+# Where new games go, as Windows sees it: the games volume, not the prefix's
+# C:\Program Files\EA Games\ in the home, which steam-backup-saves copies
+# hourly. Empty when the volume is not mounted.
+install_dir=""
+[ -d "${games}" ] && install_dir="Z:${games//\//\\}\\"
+
+# Points machine.downloadinplacedir at the games volume when it is unset or
+# still EA's default, so a folder picked in the EA app's settings stays. Only
+# while no client runs: a running client keeps its own copy.
+set_install_dir() {
+  [ -n "${install_dir}" ] || return 0
+  mkdir -p "${machine_ini%/*}" && python3 -I -c '
+import os, sys
+path, install_dir = sys.argv[1:]
+key = "machine.downloadinplacedir"
+default = "c:\\program files\\ea games\\"
+try:
+    with open(path, "rb") as f:
+        raw = f.read()
+except FileNotFoundError:
+    raw = b""
+bom = raw.startswith(b"\xef\xbb\xbf")
+text = raw.decode("utf-8-sig")
+# Split on LF only (str.splitlines also splits on U+2028 and the like, which
+# would rewrite other lines); each line keeps its own CR. EA writes LF and no
+# final newline.
+cr = "\r" if "\r\n" in text else ""
+lines = text.split("\n")
+final_nl = lines[-1] == ""
+if final_nl:
+    lines.pop()
+for i, line in enumerate(lines):
+    name, sep, value = line.partition("=")
+    if sep and name.strip().lower() == key:
+        if value.strip().lower() not in ("", default):
+            sys.exit(0)
+        lines[i] = key + "=" + install_dir + ("\r" if line.endswith("\r") else "")
+        break
+else:
+    if lines and not final_nl:
+        # The last line gets the break it lacked, in the style of the file.
+        lines[-1] += cr
+        lines.append(key + "=" + install_dir)
+    else:
+        lines.append(key + "=" + install_dir + cr)
+        final_nl = True
+out = "\n".join(lines) + ("\n" if final_nl else "")
+with open(path + ".tmp", "wb") as f:
+    f.write((b"\xef\xbb\xbf" if bom else b"") + out.encode("utf-8"))
+os.replace(path + ".tmp", path)
+' "${machine_ini}" "${install_dir}"
+}
+
+# Keyboard input from Selkies never reaches Wine's windows under labwc unless
+# Wine leaves focus to the window manager. With no XEmbed tray on the desktop,
+# Wine's explorer.exe shows tray icons in a window of its own, which labwc
+# maximizes into a full-screen white window; ShowSystray 0 stops that.
+# Both are battlenet's (battlenet.md); the EA app has a tray icon too.
+#
+# --no-wait (a desktop start) never runs `wineserver -w`: it waits for every
+# Wine client in the prefix, so a start beside a running client would hang.
+prepared() {
+  grep -qs '^"UseTakeFocus"="N"' "${pfx}/user.reg" &&
+    grep -qs '^"ShowSystray"=dword:00000000' "${pfx}/user.reg"
+}
+prepare() {
+  prepared && return 0
+  mkdir -p "${STEAM_COMPAT_DATA_PATH}" || return 1
+  "${PROTON}" run reg add 'HKCU\Software\Wine\X11 Driver' /v UseTakeFocus /d N /f || return 1
+  "${PROTON}" run reg add 'HKCU\Software\Wine\Explorer' /v ShowSystray /t REG_DWORD /d 0 /f || return 1
+  [ "$1" == "--no-wait" ] && return 0
+  # Wine writes user.reg when its wineserver exits.
+  WINEPREFIX="${pfx}" "${PROTON%/*}/files/bin/wineserver" -w
+  prepared
+}
+
+if [ "$1" == "--prepare" ]; then
+  if prepare; then
+    echo "eaapp: prefix ready at ${STEAM_COMPAT_DATA_PATH}"
+  else
+    echo "eaapp: could not prepare ${STEAM_COMPAT_DATA_PATH}" >&2
+  fi
+  # Before the desktop starts nothing runs the client, so its config is free.
+  # Only once it is installed: the installer would write its own.
+  if [ -n "$(client)" ]; then
+    set_install_dir || echo "eaapp: could not update ${machine_ini}" >&2
+  fi
+  exit 0
+fi
+
+prepare --no-wait || echo "eaapp: could not prepare ${STEAM_COMPAT_DATA_PATH}; starting anyway" >&2
+
+exe="$(client)"
+if [ -z "${exe}" ]; then
+  # A second click while the installer runs would start a second one.
+  if pgrep -f '[E]AappInstaller\.exe' >/dev/null; then
+    echo "eaapp: the EA app's installer is already running" >&2
+    exit 0
+  fi
+  # /quiet shows no window (about 2 minutes); the client starts when it is
+  # done. EAX_LAUNCH_CLIENT=0 so it starts here, after its install folder is set.
+  echo "eaapp: the EA app is not installed; running its installer"
+  args=(/quiet /norestart EAX_LAUNCH_CLIENT=0)
+  [ -n "${install_dir}" ] && args+=("EAX_DOWNLOAD_IN_PLACE_DIR=${install_dir}")
+  "${PROTON}" run "${SETUP}" "${args[@]}" || echo "eaapp: the installer failed" >&2
+  exe="$(client)"
+  if [ -z "${exe}" ]; then
+    echo "eaapp: the EA app is still not installed; see the prefix's AppData\\Local\\Temp\\EA_app_*.log" >&2
+    exit 1
+  fi
+fi
+
+if ! pgrep -f '[E]ADesktop\.exe' >/dev/null; then
+  set_install_dir || echo "eaapp: could not update ${machine_ini}" >&2
+fi
+exec "${PROTON}" run "${exe}" "$@"

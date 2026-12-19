@@ -1104,6 +1104,8 @@ func (c *LibraryController) buildPod(lib LibraryRef) *corev1.Pod {
 					// Where the image's Battle.net installs games: on the games
 					// volume, which steam-backup-saves does not copy.
 					{Name: "BATTLENET_GAMES", Value: path.Join(c.GamesPath, "battlenet")},
+					// Likewise for the image's EA app.
+					{Name: "EAAPP_GAMES", Value: path.Join(c.GamesPath, "eaapp")},
 					{Name: "PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
 						LocalObjectReference: corev1.LocalObjectReference{Name: libraryAuthSecretFor(lib.Owner)},
 						Key:                  libraryAuthKey,

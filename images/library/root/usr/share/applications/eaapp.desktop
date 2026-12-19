@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=EA app
+Comment=EA games and EA Play
+Exec=/usr/bin/eaapp
+Icon=/opt/eaapp/eaapp.png
+Categories=Game;
+Terminal=false

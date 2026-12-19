@@ -583,6 +583,9 @@ func TestLibraryEnsurePodStartsLibrary(t *testing.T) {
 	if env["BATTLENET_GAMES"] != "/games/battlenet" {
 		t.Errorf("Library BATTLENET_GAMES = %q, want the games volume's /games/battlenet", env["BATTLENET_GAMES"])
 	}
+	if env["EAAPP_GAMES"] != "/games/eaapp" {
+		t.Errorf("Library EAAPP_GAMES = %q, want the games volume's /games/eaapp", env["EAAPP_GAMES"])
+	}
 	// Set even with no addons listed, so the last one listed is uninstalled.
 	if env["WOW_ADDONS"] != "[]" {
 		t.Errorf("Library WOW_ADDONS = %q, want [] with no addons configured", env["WOW_ADDONS"])
