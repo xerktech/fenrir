@@ -222,6 +222,22 @@ RUN for lib in libfreetype.so.6 libfontconfig.so.1 libldap.so.2; do \
   && d='/etc/cont-init.d /opt/gow /usr/local/bin /usr/bin /opt/direwolf /opt/proton-cachyos' \
   && find $d ! -type l -perm /022 -exec chmod go-w {} + && test -z "$(find $d ! -type l -perm /022)"
 
+# Sessions of one EA app game (XERK-4875): launch-eaapp starts the client the
+# Library installed, in its prefix in the shared home, launches the game, and
+# stops the client when it exits. The client is 64-bit, but its installer and
+# VC++ redists are 32-bit (XERK-4873): the i386 set Battle.net needs, which
+# heroic already has, is checked as there.
+FROM game-session AS eaapp
+COPY --from=proton-cachyos /opt/proton-cachyos /opt/proton-cachyos
+COPY --chmod=755 root/opt/direwolf/launch-eaapp /opt/direwolf/launch-eaapp
+COPY --chmod=755 root/opt/gow/eaapp-startup-app.sh /opt/gow/startup-app.sh
+RUN for lib in libfreetype.so.6 libfontconfig.so.1 libldap.so.2; do \
+    ldconfig -p | grep -q "${lib} (libc6)" || { echo "no i386 ${lib}" >&2; exit 1; }; \
+  done \
+  && command -v pgrep killall paste python3 swaymsg sort find >/dev/null \
+  && d='/etc/cont-init.d /opt/gow /usr/local/bin /usr/bin /opt/direwolf /opt/proton-cachyos' \
+  && find $d ! -type l -perm /022 -exec chmod go-w {} + && test -z "$(find $d ! -type l -perm /022)"
+
 # PC VR sessions (epic XERK-2656; spike report XERK-2662, .claude/rules/vr.md):
 # the steam image plus the WiVRn server (OpenXR runtime, streams to a Quest
 # running the WiVRn client) and two OpenVR-on-OpenXR layers, xrizer and

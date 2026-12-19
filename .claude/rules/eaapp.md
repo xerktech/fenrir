@@ -62,6 +62,29 @@ EA account was available to the session. "Open" lists what still needs one.
 - Killing `EABackgroundService.exe` is undone: the client logs "Relaunching BGS after
   disconnect" and starts it again. Killing `EALocalHostSvc.exe` was not undone within 20s.
 
+## In a game session (`eaapp` target of `images/gow-nvidia32`, XERK-4875)
+
+- `launch-eaapp` (`$EAAPP_PRODUCT`, allowlist `swbf2`) runs the Library's prefix
+  (`~/.local/share/eaapp`) and client with the image's `/opt/proton-cachyos`, the Library's pin
+  (`TestBattlenetProtonMatchesLibrary` covers both targets: one stage).
+  - `swbf2` → offer `1035052`, exe `starwarsbattlefrontii.exe`: both unverified until XERK-4900.
+    The id is the one an Origin log showed Battlefront II launching with (2020); the EA app takes
+    the contentID from a game's `installerdata.xml`. Fix the case once XERK-4900 records them.
+  - The catalogue (XERK-4876) must use the same allowlist, as Battle.net's does.
+  - Client: the newest `EA Desktop/<version>/EA Desktop/EADesktop.exe` by `sort -V` (13.847 >
+    13.9); the launch goes through `EALauncher.exe` beside it.
+  - Shape copied from `launch-battlenet` (`battlenet.md`): one launch 5s after the client is up
+    (LSX on 127.0.0.1:3216 in `/proc/net/tcp`; after 60s regardless), then only every 90s with no
+    game; game matched by Wine's argv[0] in any case, Proton wrappers excluded; other
+    `steam_proton` windows to the scratchpad under sway; `killall sway` on failure; `wineserver -k`
+    at the end; refuses the host user namespace.
+  - No pad repair (`battlenet-pad-repair.py`): the half-installed Wolf pad is unseen here. Add
+    it if XERK-4900 sees XInput slots read 1167.
+  - It installs nothing: a missing client, a patch or an expired sign-in end the session after
+    `EAAPP_LAUNCH_TIMEOUT` (300s).
+  - Tests: `images/gow-nvidia32/launch_eaapp_test.go` (shares `launch_battlenet_test.go`'s
+    decoys and PID-namespace runner; its pitfalls apply).
+
 ## Loopback listeners (requireAppPod)
 
 - `127.0.0.1:3215` — `EALocalHostSvc.exe`, HTTP (`404` at `/`); falls back to `4215` when taken.
