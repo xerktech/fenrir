@@ -193,6 +193,7 @@ paths:
   - labwc loads an absolute icon path only if it ends in `.png`/`.svg`/`.xpm`, so the menus
     point at a copy of `.DirIcon` in `/usr/share/pixmaps`, outside the dir the updater replaces.
 - Battle.net (`/usr/bin/battlenet`, `init-battlenet`) is in `.claude/rules/battlenet.md`.
+- The EA app (`/usr/bin/eaapp`, `init-eaapp`) is in `.claude/rules/eaapp.md`.
 - linuxserver's `init-selkies-config` copies the default `menu.xml` into the home only when it
   has none, then restores its own `menu.xml.bak` of that first copy at every start: menu items
   added later never reached an existing home (XERK-2363). `init-desktop-menu` (ordered before it

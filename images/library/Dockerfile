@@ -1,5 +1,6 @@
 # Game library desktop: linuxserver's Selkies Steam image plus Heroic Games
-# Launcher (Epic/GOG/Amazon), Xodus Nexus (Microsoft Store) and Battle.net.
+# Launcher (Epic/GOG/Amazon), Xodus Nexus (Microsoft Store), Battle.net and the
+# EA app.
 # Served over Selkies behind Authentik via the operator, which sets PASSWORD/CUSTOM_USER
 # at runtime and adds them itself.
 # Run it with /dev/shm as a memory-backed emptyDir: Steam's CEF and Heroic's
@@ -77,6 +78,28 @@ RUN set -eu; \
     { echo "Battle.net-Setup.exe has no 256px PNG icon" >&2; exit 1; }; \
   chmod 0644 /opt/battlenet/battlenet.png
 
+# EA's installer (a WiX Burn bundle that downloads the client), pinned by hash.
+# EA serves it only at an unversioned URL whose bytes change with every EA app
+# release, so this build fails when EA ships one: bump the SHA256 to the new
+# file's (it pins the client MSI too, by the hash the bundle carries). The EA
+# app updates itself once installed, so this only has to install it.
+FROM debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f AS eaapp
+ARG EAAPP_INSTALLER_SHA256=1c308362f0f02c6cc68d338f5cc25e56fbb503729bd3c1294e159b53fe76cdca
+RUN set -eu; \
+  apt-get update; apt-get install -y --no-install-recommends ca-certificates curl icoutils; \
+  mkdir -p /opt/eaapp; \
+  curl -fsSL -o /opt/eaapp/EAappInstaller.exe \
+    "https://origin-a.akamaihd.net/EA-Desktop-Client-Download/installer-releases/EAappInstaller.exe"; \
+  echo "${EAAPP_INSTALLER_SHA256}  /opt/eaapp/EAappInstaller.exe" | sha256sum -c -; \
+  chmod 0644 /opt/eaapp/EAappInstaller.exe; \
+  # The menu's EA icon: the installer's own 256px logo, so it moves with the
+  # pin. The build fails if the installer stops carrying one.
+  wrestool -x -t 14 /opt/eaapp/EAappInstaller.exe >/tmp/eaapp.ico; \
+  icotool -x -w 256 -o /opt/eaapp/eaapp.png /tmp/eaapp.ico; \
+  [ "$(head -c 4 /opt/eaapp/eaapp.png 2>/dev/null | tail -c 3)" = PNG ] || \
+    { echo "EAappInstaller.exe has no 256px PNG icon" >&2; exit 1; }; \
+  chmod 0644 /opt/eaapp/eaapp.png
+
 FROM lscr.io/linuxserver/steam:latest@sha256:d1c9f2c6d522169f6dcede9b17076c0e31ddbc5f9c4a102562cecddfe2d4ecdb
 
 # The baseline: init-heroic-update installs a newer release at pod start.
@@ -92,6 +115,7 @@ COPY --from=nexus /opt/xodus-nexus /opt/xodus-nexus
 COPY --from=nexus /opt/xodus-nexus.png /usr/share/pixmaps/xodus-nexus.png
 COPY --from=battlenet /opt/proton-cachyos /opt/proton-cachyos
 COPY --from=battlenet /opt/battlenet /opt/battlenet
+COPY --from=eaapp /opt/eaapp /opt/eaapp
 
 RUN \
   # The COPY above makes everything 755; these are data, 644 as in the session image.
@@ -132,7 +156,7 @@ RUN \
   # (XERK-2361 QA). Its class, steam_proton, is every Proton window's.
   sed -i 's|<windowRule identifier="\*"><action name="Maximize" /></windowRule>|&\n    <windowRule identifier="steam_proton" title="Battle.net Login"><action name="UnMaximize" /></windowRule>|' /defaults/labwc.xml && \
   grep -qF '<windowRule identifier="steam_proton" title="Battle.net Login"><action name="UnMaximize" /></windowRule>' /defaults/labwc.xml && \
-  echo "**** add heroic, xodus nexus and battle.net to the openbox menus ****" && \
+  echo "**** add heroic, xodus nexus, battle.net and the ea app to the openbox menus ****" && \
   for menu in /defaults/menu.xml /defaults/menu_wayland.xml; do \
     sed -i 's|</menu>|<item label="Heroic" icon="/usr/share/icons/hicolor/48x48/apps/heroic.png"><action name="Execute"><command>/usr/bin/wrapped-heroic</command></action></item>\n</menu>|' "$menu" && \
     grep -q wrapped-heroic "$menu" || exit 1; \
@@ -140,8 +164,11 @@ RUN \
     grep -q '/usr/bin/xodus-nexus' "$menu" || exit 1; \
     sed -i 's|</menu>|<item label="Battle.net" icon="/opt/battlenet/battlenet.png"><action name="Execute"><command>/usr/bin/battlenet</command></action></item>\n</menu>|' "$menu" && \
     grep -q '/usr/bin/battlenet' "$menu" || exit 1; \
+    sed -i 's|</menu>|<item label="EA app" icon="/opt/eaapp/eaapp.png"><action name="Execute"><command>/usr/bin/eaapp</command></action></item>\n</menu>|' "$menu" && \
+    grep -q '/usr/bin/eaapp' "$menu" || exit 1; \
   done && \
   test -f /opt/battlenet/battlenet.png && \
+  test -f /opt/eaapp/eaapp.png && \
   echo "**** resolve game sessions' Steam paths ****" && \
   # Sessions mount the shared Steam home at /home/retro, and Steam records
   # absolute paths (~/.steam/steam, library folders); see init-steam-home.
