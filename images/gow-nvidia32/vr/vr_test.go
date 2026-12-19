@@ -832,7 +832,7 @@ func TestVRStartSeedsKnownKeysFromHeadsets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(b, &got); err != nil || len(got) != 1 || got[0]["key"] != testHeadsetKey || got[0]["name"] != "Quest 3" {
+	if err = json.Unmarshal(b, &got); err != nil || len(got) != 1 || got[0]["key"] != testHeadsetKey || got[0]["name"] != "Quest 3" {
 		t.Errorf("known_keys.json = %s (%v); want only the seeded key", b, err)
 	}
 
