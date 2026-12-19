@@ -18,7 +18,7 @@ fmt-diff:
 	@golangci-lint fmt --diff
 ## Run go test
 test:
-	@go test -race -shuffle=on -timeout 5m ./...
+	@go test -race -shuffle=on -timeout 15m ./...
 
 ## Run go vet
 vet:

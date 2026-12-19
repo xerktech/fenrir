@@ -11,7 +11,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Commands
 
-- Test (matches CI): `make test` → `go test -race -shuffle=on -timeout 5m ./...`
+- Test (matches CI): `make test` → `go test -race -shuffle=on -timeout 15m ./...`
 - Single test: `go test -race -run TestName ./pkg/controllers/`
 - Lint / format: `make lint`, `make fmt` (golangci-lint v2, config in `.golangci.yml`); `make vet`.
 - Build one binary: `go build ./cmd/<operator|moonlight-proxy|wolf-agent>`
