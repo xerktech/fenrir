@@ -40,7 +40,7 @@ func TestSessionImagesUseUmask022(t *testing.T) {
 	for name := range want {
 		t.Errorf("no %s stage in the Dockerfile", name)
 	}
-	for _, from := range []string{"heroic AS game-session", "game-session AS nexus", "game-session AS battlenet"} {
+	for _, from := range []string{"heroic AS game-session", "game-session AS nexus", "game-session AS battlenet", "game-session AS eaapp"} {
 		if !strings.Contains(string(dockerfile), "\nFROM "+from+"\n") {
 			t.Errorf("no FROM %s: the game-session targets no longer inherit heroic's UMASK", from)
 		}

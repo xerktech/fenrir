@@ -1,0 +1,264 @@
+#!/bin/bash
+# launch-eaapp [product]: plays one EA app game in a session and exits when it
+# does, so the session ends with the game (XERK-4875). The product is the
+# argument or $EAAPP_PRODUCT, a name from the list below. Shaped after
+# launch-battlenet (.claude/rules/battlenet.md); what is EA's own is in
+# .claude/rules/eaapp.md:
+# - EALauncher.exe "origin2://game/launch?offerIds=<id>" hands the client a
+#   launch, queued if it is running and delivered even from a cold start
+#   (XERK-4873). Whether a repeated one starts a second copy of the game is
+#   unmeasured, so it is sent as Battle.net's is: once the client is up, then
+#   only on a long interval with no game.
+# - The client starts the game, not either `proton run`, so wait on the game's
+#   process, then `wineserver -k` the prefix: the client, its services and
+#   EALaunchHelper.exe otherwise keep running.
+#
+# The client and its games are installed (and kept patched) from the Library,
+# which shares this prefix and Proton pin. A game the client must patch first
+# shows the EA app's window, not a hung screen, until $EAAPP_LAUNCH_TIMEOUT
+# ends the session; so does an expired sign-in.
+
+PROTON="${EAAPP_PROTON:-/opt/proton-cachyos/proton}"
+UID_MAP="${EAAPP_UID_MAP:-/proc/self/uid_map}"
+timeout="${EAAPP_LAUNCH_TIMEOUT:-300}"
+resend="${EAAPP_RESEND_INTERVAL:-90}"
+# EADesktop.exe's Origin SDK (LSX) server, which games talk to, listens on
+# 127.0.0.1:3216 once the client is up (XERK-4873).
+lsx_port="${EAAPP_LSX_PORT:-3216}"
+ready_wait="${EAAPP_READY_WAIT:-60}"
+settle="${EAAPP_SETTLE:-5}"
+
+log() { echo "launch-eaapp: $*" >&2; }
+
+# GoW's launcher runs `<this> && killall sway` under sway: a failure would
+# leave the session on an empty desktop. End it here instead (XERK-2363 QA).
+end_session() {
+  local status=$?
+  if [ "${status}" -ne 0 ] && [ "${SWAY_STOP_ON_APP_EXIT:-}" = yes ]; then
+    killall sway
+  fi
+  return "${status}"
+}
+trap end_session EXIT
+
+product="${1:-${EAAPP_PRODUCT:-}}"
+# Only games known to launch this way: the offer id goes into the client's
+# command line, the executable into a process pattern. Each: offer id and
+# executable (Wine's argv[0] for the game, matched in any case).
+# swbf2's id and executable are unverified (XERK-4900 records them): 1035052
+# is the id an Origin log showed Battlefront II launching with (2020), and the
+# EA app takes the contentID from a game's installerdata.xml.
+case "${product}" in
+  swbf2) offer=1035052 exe=starwarsbattlefrontii.exe ;;  # STAR WARS Battlefront II (2017)
+  *)
+    log "unknown product '${product}'; expected one of: swbf2"
+    exit 2
+    ;;
+esac
+for n in "${timeout}" "${resend}" "${lsx_port}" "${ready_wait}"; do
+  if [[ ! "${n}" =~ ^[1-9][0-9]{0,4}$ ]]; then
+    log "EAAPP_LAUNCH_TIMEOUT, _RESEND_INTERVAL, _LSX_PORT and _READY_WAIT must be whole numbers"
+    exit 2
+  fi
+done
+if ((lsx_port > 65535)); then
+  log "EAAPP_LSX_PORT must be a TCP port"
+  exit 2
+fi
+# No leading zero: bash's arithmetic reads 08 as bad octal and abandons the
+# launch loop, so the launch would never be sent (QA).
+if [[ ! "${settle}" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
+  log "EAAPP_SETTLE must be whole seconds"
+  exit 2
+fi
+
+# The EA app serves its LSX and local-host listeners on 127.0.0.1 (XERK-4873):
+# run only off the host network. Its App needs spec.requireAppPod, which puts it
+# in the user-namespaced App pod; the host user namespace maps every ID to
+# itself. An unreadable map counts as the host's.
+if ! read -r inside outside count <"${UID_MAP}" ||
+  [ "${inside}-${outside}-${count}" = "0-0-4294967295" ]; then
+  log "refusing to run in the host user namespace: its pod may be host-networked," \
+    "where the EA app's listeners would be the node's loopback; set spec.requireAppPod"
+  exit 2
+fi
+
+export STEAM_COMPAT_DATA_PATH="${EAAPP_PREFIX:-${HOME}/.local/share/eaapp}"
+export STEAM_COMPAT_CLIENT_INSTALL_PATH="${HOME}/.local/share/Steam"
+# Xalia walks CEF's accessibility tree at a quarter of a core.
+export PROTON_USE_XALIA=0
+# This Proton otherwise fetches an unpinned DLL into the prefix on every run.
+export PROTON_FSR4_UPGRADE=0
+pfx="${STEAM_COMPAT_DATA_PATH}/pfx"
+
+# C:\Program Files\Electronic Arts\EA Desktop\<version>\EA Desktop\: its
+# unversioned "EA Desktop\EA Desktop" is a Windows link Linux sees as an empty
+# directory (XERK-4873), so take the newest versioned folder.
+shopt -s nullglob
+clients=("${pfx}/drive_c/Program Files/Electronic Arts/EA Desktop/"*/"EA Desktop/EADesktop.exe")
+shopt -u nullglob
+client=""
+if [ "${#clients[@]}" -gt 0 ]; then
+  client="$(printf '%s\n' "${clients[@]}" | sort -V | tail -n 1)"
+fi
+if [ -z "${client}" ] || [ ! -f "${client%/*}/EALauncher.exe" ]; then
+  log "the EA app is not installed in ${STEAM_COMPAT_DATA_PATH}; install it from the Library"
+  exit 1
+fi
+launcher="${client%/*}/EALauncher.exe"
+
+# The game inherits the client's environment. vkd3d-proton keeps its pipeline
+# cache in the game's working directory and DXVK beside its executable, both
+# on the shared games volume; keep them per game in the home instead, as
+# launch-nexus does (XERK-2349). An explicit value is kept.
+cache="${XDG_CACHE_HOME:-${HOME}/.cache}"
+if [ -z "${VKD3D_SHADER_CACHE_PATH:-}" ] && mkdir -p "${cache}/vkd3d-proton/eaapp-${product}"; then
+  export VKD3D_SHADER_CACHE_PATH="${cache}/vkd3d-proton/eaapp-${product}"
+fi
+if [ -z "${DXVK_STATE_CACHE_PATH:-}" ] && mkdir -p "${cache}/dxvk/eaapp-${product}"; then
+  export DXVK_STATE_CACHE_PATH="${cache}/dxvk/eaapp-${product}"
+fi
+
+games="${EAAPP_GAMES:-/games/eaapp}"
+# Only a warning: the client still runs (to install it, say) until the
+# timeout, whose reason would otherwise read as patching or a sign-in. The
+# game's folder name is unrecorded, so any folder directly under the volume.
+if [ -z "$(find -L "${games}" -mindepth 2 -maxdepth 2 -type f -iname "${exe}" -print -quit 2>/dev/null)" ]; then
+  log "${product} does not look installed in ${games}; install it from the Library"
+fi
+
+# Wine names the game's process by the path it was started with, then its
+# arguments (Battle.net's WoW: Z:\games\...\WoW.exe -launcherlogin -uid wow).
+# Either separator, any case, with or without a drive and directory. Only the
+# program, the start of the line up to the first " -": other command lines
+# (a crash reporter, a shell) may name the game in their arguments.
+game='^(([A-Za-z]:)?[\\/](([^ ]| [^-])*[\\/])?)?'"${exe//./\\.}"'( |$)'
+# Proton's own wrappers carry a started program's path as an argument
+# (wine-preloader ... steam.exe /games/.../game.exe ...), which the
+# space-crossing directory above would take in: a program part with a second
+# path in it (a space, then / \ or a drive) is not the game.
+game_pids() {
+  local pid cmd
+  while read -r pid cmd; do
+    if [[ " ${cmd%% -*}" =~ .\ ([A-Za-z]:)?[\\/] ]]; then
+      continue
+    fi
+    echo "${pid}"
+  done < <(pgrep -a -u "$(id -u)" -f -i "${game}")
+}
+game_running() { [ -n "$(game_pids)" ]; }
+
+# Whether the client is up: its LSX server listens (state 0A) on lsx_port.
+client_ready() {
+  local port
+  printf -v port '%04X' "${lsx_port}"
+  grep -qs -E "^ *[0-9]+: [0-9A-F]+:${port} [0-9A-F]+:0000 0A " /proc/net/tcp /proc/net/tcp6
+}
+
+# Under sway every other Wine window shares the screen with the game's (the
+# client's tiles beside it, Wine's desktop window floats over it; XERK-2363).
+# While the game runs, move every Wine window not the game process's own to
+# sway's scratchpad; until then they stay in view (sign-in, patching). Run
+# again and again: the client may open or re-show a window at any time.
+hide_other_windows() {
+  local pids id
+  pids="$(game_pids | paste -sd, -)"
+  [ -n "${pids}" ] || return 0
+  swaymsg -t get_tree 2>/dev/null | python3 -I -c '
+import json, sys
+game = set(sys.argv[1].split(","))
+def walk(node, workspace):
+    if node.get("type") == "workspace":
+        workspace = node.get("name")
+    props = node.get("window_properties") or {}
+    if (props.get("class") == "steam_proton" and workspace != "__i3_scratch"
+            and str(node.get("pid")) not in game):
+        print(int(node["id"]))
+    for child in node.get("nodes", []) + node.get("floating_nodes", []):
+        walk(child, workspace)
+try:
+    walk(json.load(sys.stdin), None)
+except ValueError:
+    pass
+' "${pids}" | while read -r id; do
+    swaymsg "[con_id=${id}] move scratchpad" >/dev/null ||
+      log "could not move window ${id} out of the game's way"
+  done
+}
+
+# Ends the client, its services, the game and every `proton run` on the prefix.
+stop_eaapp() {
+  WINEPREFIX="${pfx}" "${PROTON%/*}/files/bin/wineserver" -k
+  # The wrappers should exit with it; one that does not must not hold the session.
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -z "$(jobs -pr)" ] && break
+    sleep 1
+  done
+  # shellcheck disable=SC2046 # one PID per word
+  kill $(jobs -pr) 2>/dev/null
+  # One that ignores TERM too is killed, never waited on without end (QA).
+  for _ in 1 2 3 4 5; do
+    [ -z "$(jobs -pr)" ] && break
+    sleep 1
+  done
+  # shellcheck disable=SC2046 # one PID per word
+  kill -KILL $(jobs -pr) 2>/dev/null
+  wait
+}
+
+# No pad registry repair (launch-battlenet's battlenet-pad-repair.py): the
+# half-installed Wolf pad has not been seen in this prefix (XERK-4900).
+
+log "starting the EA app for ${product}"
+"${PROTON}" run "${client}" &
+client_pid=$!
+
+# A second client start only hands off to the first, and its `proton run`
+# returns (XERK-4873); the first's wrapper is the one waited on. A launch the
+# client takes twice may start a second copy of the game, so send once,
+# $settle seconds after the client is up (or after $ready_wait regardless),
+# and again only every $resend seconds without a game.
+deadline=$((SECONDS + timeout))
+ready_by=$((SECONDS + ready_wait))
+ready_at=""
+next_send=""
+sends=0
+until game_running; do
+  if ! kill -0 "${client_pid}" 2>/dev/null; then
+    log "the EA app exited before ${product} started"
+    stop_eaapp
+    exit 1
+  fi
+  if ((SECONDS >= deadline)); then
+    log "${product} did not start within ${timeout}s (patching, or signed out?)"
+    stop_eaapp
+    exit 1
+  fi
+  if [ -z "${next_send}" ]; then
+    if [ -z "${ready_at}" ] && client_ready; then
+      ready_at=${SECONDS}
+      log "the EA app is up"
+      next_send=$((SECONDS + settle))
+    elif ((SECONDS >= ready_by)); then
+      log "the EA app not seen up within ${ready_wait}s; launching anyway"
+      next_send=${SECONDS}
+    fi
+  fi
+  if [ -n "${next_send}" ] && ((SECONDS >= next_send)); then
+    # In the background: EALaunchHelper.exe stays up after delivering it, and
+    # its wrapper must not hold the loop. wineserver -k ends it with the rest.
+    "${PROTON}" run "${launcher}" "origin2://game/launch?offerIds=${offer}" &
+    sends=$((sends + 1))
+    log "sent launch ${sends} for ${product}"
+    next_send=$((SECONDS + resend))
+  fi
+  sleep 1
+done
+
+log "${product} is running"
+while game_running; do
+  [ -n "${SWAYSOCK:-}" ] && hide_other_windows
+  sleep 2
+done
+log "${product} exited; stopping the EA app"
+stop_eaapp
