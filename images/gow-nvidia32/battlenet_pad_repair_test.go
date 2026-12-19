@@ -170,8 +170,9 @@ func TestBattlenetPadRepairKeepsABackup(t *testing.T) {
 // launch-battlenet repairs the prefix before it starts the client.
 func TestLaunchBattlenetRepairsHalfInstalledPad(t *testing.T) {
 	// As the host's root the repair refuses; the launch runs it as root of
-	// its own namespace only where unshare works.
-	if os.Geteuid() == 0 && !userNamespaceWorks() {
+	// its own namespace only where unshare works, PID namespace included
+	// (runLaunchBattlenet wraps the launch only when pidNamespaceWorks).
+	if os.Geteuid() == 0 && (!userNamespaceWorks() || !pidNamespaceWorks()) {
 		t.Skip("as root without unshare -Ur the repair refuses (TestBattlenetPadRepairRefusesRoot)")
 	}
 	skipBesideOtherWineserver(t)
