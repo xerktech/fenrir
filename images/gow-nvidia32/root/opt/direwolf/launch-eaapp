@@ -61,7 +61,13 @@ for n in "${timeout}" "${resend}" "${lsx_port}" "${ready_wait}"; do
     exit 2
   fi
 done
-if [[ ! "${settle}" =~ ^[0-9]{1,3}$ ]]; then
+if ((lsx_port > 65535)); then
+  log "EAAPP_LSX_PORT must be a TCP port"
+  exit 2
+fi
+# No leading zero: bash's arithmetic reads 08 as bad octal and abandons the
+# launch loop, so the launch would never be sent (QA).
+if [[ ! "${settle}" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
   log "EAAPP_SETTLE must be whole seconds"
   exit 2
 fi
@@ -190,6 +196,13 @@ stop_eaapp() {
   done
   # shellcheck disable=SC2046 # one PID per word
   kill $(jobs -pr) 2>/dev/null
+  # One that ignores TERM too is killed, never waited on without end (QA).
+  for _ in 1 2 3 4 5; do
+    [ -z "$(jobs -pr)" ] && break
+    sleep 1
+  done
+  # shellcheck disable=SC2046 # one PID per word
+  kill -KILL $(jobs -pr) 2>/dev/null
   wait
 }
 

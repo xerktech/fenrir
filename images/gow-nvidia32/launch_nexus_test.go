@@ -94,13 +94,13 @@ func TestLaunchNexusEndsTheSessionWhenTheLaunchFails(t *testing.T) {
 }
 
 // The driver trims its cache in the session's first OpenGL process (sway), so
-// the setting must be in the game-session image's environment (nexus and
-// battlenet build on it), not only the game's.
+// the setting must be in the game-session image's environment (nexus,
+// battlenet and eaapp build on it), not only the game's.
 func TestGameSessionImageKeepsTheNVIDIAShaderCache(t *testing.T) {
 	if !strings.Contains(dockerfileStage(t, "heroic AS game-session"), "\nENV __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1\n") {
 		t.Fatal("the game-session stage must set ENV __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1")
 	}
-	for _, target := range []string{"nexus", "battlenet"} {
+	for _, target := range []string{"nexus", "battlenet", "eaapp"} {
 		dockerfileStage(t, "game-session AS "+target)
 	}
 }

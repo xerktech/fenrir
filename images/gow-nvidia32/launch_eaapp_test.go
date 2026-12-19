@@ -39,7 +39,9 @@ case "$*" in
     echo $! >"$STUB_DIR/game.pid"
   fi
   # EALaunchHelper.exe stays up after delivering the launch.
-  [ -n "${EXEC_STAYS_UP:-}" ] && exec sleep 600 ;;
+  [ -n "${EXEC_STAYS_UP:-}" ] && exec sleep 600
+  # One that ignores TERM as well.
+  [ -n "${EXEC_IGNORES_TERM:-}" ] && exec bash -c 'trap "" TERM; sleep 600 & wait; wait' ;;
 *)
   echo "client VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-} DXVK_STATE_CACHE_PATH=${DXVK_STATE_CACHE_PATH:-}" >>"$STUB_LOG"
   [ -n "${CLIENT_EXITS:-}" ] && exit 0
@@ -224,6 +226,14 @@ func TestLaunchEAappOutlivesStuckLaunchWrappers(t *testing.T) {
 	}
 }
 
+// Nor one that ignores TERM: it is killed, the session ends.
+func TestLaunchEAappKillsLaunchWrappersIgnoringTerm(t *testing.T) {
+	r := runLaunchEAapp(t, true, []string{"swbf2"}, "GAME_SECONDS=3", "EXEC_IGNORES_TERM=1")
+	if r.code != 0 || !strings.Contains(r.out, "swbf2 exited; stopping the EA app") {
+		t.Fatalf("exit %d, want 0 after the game\n%s", r.code, r.out)
+	}
+}
+
 func TestLaunchEAappEndsWhenTheGameNeverStarts(t *testing.T) {
 	r := runLaunchEAapp(t, true, []string{"swbf2"}, "EAAPP_LAUNCH_TIMEOUT=3")
 	if r.code != 1 || !strings.Contains(r.out, "did not start within 3s") {
@@ -283,7 +293,7 @@ func TestLaunchEAappRefusesUnknownProducts(t *testing.T) {
 func TestLaunchEAappRefusesBadTimings(t *testing.T) {
 	for _, env := range []string{"EAAPP_LAUNCH_TIMEOUT=0", "EAAPP_LAUNCH_TIMEOUT=$(id)",
 		"EAAPP_RESEND_INTERVAL=-1", "EAAPP_RESEND_INTERVAL=1.5", "EAAPP_LSX_PORT=lsx",
-		"EAAPP_READY_WAIT=0", "EAAPP_SETTLE=-1"} {
+		"EAAPP_READY_WAIT=0", "EAAPP_SETTLE=-1", "EAAPP_SETTLE=08", "EAAPP_LSX_PORT=65536"} {
 		if r := runLaunchEAapp(t, true, []string{"swbf2"}, env); r.code != 2 {
 			t.Errorf("%s: exit %d, want 2\n%s", env, r.code, r.out)
 		}
@@ -368,6 +378,9 @@ func TestLaunchEAappMovesOtherWindowsOutOfTheGamesWay(t *testing.T) {
 		if id, ok := strings.CutPrefix(c, "swaymsg [con_id="); ok {
 			id, _, _ = strings.Cut(id, "]")
 			moved[id] = true
+			if !strings.HasSuffix(c, "] move scratchpad SWAYSOCK=/run/sway.sock") {
+				t.Errorf("unexpected sway command %q", c)
+			}
 		}
 	}
 	if !moved["101"] || !moved["102"] || moved["103"] || moved["104"] {
