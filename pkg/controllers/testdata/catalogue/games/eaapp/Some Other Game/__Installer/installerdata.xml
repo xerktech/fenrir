@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<DiPManifest version="4.0">
+  <contentIDs>
+    <contentID>71234</contentID>
+  </contentIDs>
+  <gameTitles>
+    <gameTitle locale="en_US">Some Other Game</gameTitle>
+  </gameTitles>
+</DiPManifest>

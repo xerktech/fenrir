@@ -108,8 +108,9 @@ func TestCatalogueScanFixtures(t *testing.T) {
 		"steam/1245620":          `ELDEN RING "Shadow" Edition`, // StateFlags 6: installed, update pending
 		"epic/Quail":             "Hades",
 		"gog/1207658924":         "Unreal Tournament 2004",
-		"nexus/3f2a9c1e7b4d5a60": "Minecraft Dungeons", // not the incomplete one, nor the unusable ID
-		"battlenet/wow":          "World of Warcraft",  // not the client, nor unlaunchable or uninstalled products
+		"nexus/3f2a9c1e7b4d5a60": "Minecraft Dungeons",       // not the incomplete one, nor the unusable ID
+		"battlenet/wow":          "World of Warcraft",        // not the client, nor unlaunchable or uninstalled products
+		"eaapp/swbf2":            "STAR WARS Battlefront II", // not the game launch-eaapp does not play
 	}
 	if len(got) != len(want) {
 		t.Errorf("scanned %d games, want %d: %+v", len(got), len(want), games)
@@ -228,6 +229,7 @@ func TestLaunchCommand(t *testing.T) {
 		{catalogueGame{Store: v1alpha1types.CatalogueStoreGOG, ID: "1207658924"}, "heroic 'heroic://launch?appName=1207658924&runner=gog'"},
 		{catalogueGame{Store: v1alpha1types.CatalogueStoreNexus, ID: "3f2a9c1e7b4d5a60"}, "xodus-nexus --launch-game 3f2a9c1e7b4d5a60"},
 		{catalogueGame{Store: v1alpha1types.CatalogueStoreBattlenet, ID: "wow"}, "/opt/direwolf/launch-battlenet wow"},
+		{catalogueGame{Store: v1alpha1types.CatalogueStoreEAapp, ID: "swbf2"}, "/opt/direwolf/launch-eaapp swbf2"},
 	} {
 		if got := launchCommand(&tc.game); got != tc.want {
 			t.Errorf("launchCommand(%+v) = %q, want %q", tc.game, got, tc.want)

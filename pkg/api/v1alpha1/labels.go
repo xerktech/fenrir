@@ -62,6 +62,7 @@ var libraryStores = map[string]bool{
 	CatalogueStoreGOG:       true,
 	CatalogueStoreNexus:     true,
 	CatalogueStoreBattlenet: true,
+	CatalogueStoreEAapp:     true,
 }
 
 // AppVisibleTo reports whether a User playing from owner's library ("" the
@@ -92,4 +93,7 @@ const (
 	// CatalogueStoreBattlenet marks an App made from a Blizzard game
 	// installed with Battle.net in the Library.
 	CatalogueStoreBattlenet = "battlenet"
+	// CatalogueStoreEAapp marks an App made from an EA game installed with
+	// the EA app in the Library.
+	CatalogueStoreEAapp = "eaapp"
 )

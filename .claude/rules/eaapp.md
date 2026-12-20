@@ -95,7 +95,8 @@ EA account was available to the session. "Open" lists what still needs one.
   - `swbf2` → offer `1035052`, exe `starwarsbattlefrontii.exe`: both unverified until XERK-4900.
     The id is the one an Origin log showed Battlefront II launching with (2020); the EA app takes
     the contentID from a game's `installerdata.xml`. Fix the case once XERK-4900 records them.
-  - The catalogue (XERK-4876) must use the same allowlist, as Battle.net's does.
+  - The catalogue's `eaappProducts` (XERK-4876, `catalogue.md`) is the same allowlist, offers and
+    exes included (`TestEAappProductsLaunchable`).
   - Client: the newest `EA Desktop/<version>/EA Desktop/EADesktop.exe` by `sort -V` (13.847 >
     13.9); the launch goes through `EALauncher.exe` beside it.
   - Shape copied from `launch-battlenet` (`battlenet.md`): one launch 5s after the client is up
@@ -138,6 +139,8 @@ EA account was available to the session. "Open" lists what still needs one.
 
 - Sign-in token location and whether "Keep me signed in" (checked by default) survives a
   restart. Never print it.
-- Installed-games record (file + format) for the catalogue scan, and SWBF2's offer id.
+- Installed-games record (file + format), and SWBF2's offer id. The catalogue reads each game
+  folder's `__Installer/installerdata.xml` meanwhile (`catalogue.md`); check that it lists the
+  offer id `launch-eaapp` sends.
 - SWBF2 install to `Z:\games\eaapp\`, launch by offer id, anti-cheat, whether it runs under
   Wine, and whether the Wolf pad reaches it in an App-pod session.

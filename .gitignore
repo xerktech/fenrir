@@ -43,3 +43,6 @@ packaged/
 
 # Python bytecode (image scripts run in tests)
 __pycache__/
+
+# Catalogue scan fixtures: empty stand-ins for EA app game executables.
+!pkg/controllers/testdata/catalogue/games/eaapp/*/*.exe
