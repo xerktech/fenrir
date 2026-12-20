@@ -94,6 +94,8 @@ func main() {
 		"App copied for each installed Epic/GOG game, launched through Heroic. Empty: Heroic games are not catalogued. Needs --library-port")
 	catalogueNexusApp := flag.String("catalogue-nexus-app", "",
 		"App copied for each Microsoft Store game installed with Xodus Nexus. Empty: Nexus games are not catalogued. Needs --library-port")
+	catalogueEAappApp := flag.String("catalogue-eaapp-app", "",
+		"App copied for each EA game installed with the EA app (its pod template runs launch-eaapp, which reads $EAAPP_PRODUCT; set spec.requireAppPod). Empty: EA app games are not catalogued. Needs --library-port")
 	catalogueBattlenetApp := flag.String("catalogue-battlenet-app", "",
 		"App copied for each Blizzard game installed with Battle.net (its pod template runs launch-battlenet, which reads $BATTLENET_PRODUCT). Empty: Battle.net games are not catalogued. Needs --library-port")
 	rommURL := flag.String("romm-url", "",
@@ -201,8 +203,8 @@ func main() {
 	if wowAddonsErr != nil {
 		klog.Errorf("--library-wow-addons: %v; the Library leaves WoW addons as they are", wowAddonsErr)
 	}
-	if *libraryPort == 0 && (*catalogueSteamApp != "" || *catalogueHeroicApp != "" || *catalogueNexusApp != "" || *catalogueBattlenetApp != "") {
-		klog.Fatal("--catalogue-steam-app, --catalogue-heroic-app, --catalogue-nexus-app and --catalogue-battlenet-app need --library-port: the catalogue is read from the Library")
+	if *libraryPort == 0 && (*catalogueSteamApp != "" || *catalogueHeroicApp != "" || *catalogueNexusApp != "" || *catalogueBattlenetApp != "" || *catalogueEAappApp != "") {
+		klog.Fatal("--catalogue-steam-app, --catalogue-heroic-app, --catalogue-nexus-app, --catalogue-battlenet-app and --catalogue-eaapp-app need --library-port: the catalogue is read from the Library")
 	}
 	if *libraryIdleTimeout <= 0 {
 		klog.Fatalf("--library-idle-timeout must be positive, got %s", *libraryIdleTimeout)
@@ -357,12 +359,12 @@ func main() {
 		if err = libraryController.WatchCloseRequests(pairingInformer, direwolfClient.DirewolfV1alpha1().Pairings(*namespace)); err != nil {
 			klog.Fatalf("Library: %v", err)
 		}
-		if *catalogueSteamApp != "" || *catalogueHeroicApp != "" || *catalogueNexusApp != "" || *catalogueBattlenetApp != "" {
+		if *catalogueSteamApp != "" || *catalogueHeroicApp != "" || *catalogueNexusApp != "" || *catalogueBattlenetApp != "" || *catalogueEAappApp != "" {
 			libraryController.Catalogue = controllers.NewCatalogue(
 				direwolfClient.DirewolfV1alpha1().Apps(*namespace),
 				libraryController.Exec,
 				*libraryGamesPath,
-				controllers.CatalogueOptions{SteamBaseApp: *catalogueSteamApp, HeroicBaseApp: *catalogueHeroicApp, NexusBaseApp: *catalogueNexusApp, BattlenetBaseApp: *catalogueBattlenetApp},
+				controllers.CatalogueOptions{SteamBaseApp: *catalogueSteamApp, HeroicBaseApp: *catalogueHeroicApp, NexusBaseApp: *catalogueNexusApp, BattlenetBaseApp: *catalogueBattlenetApp, EAappBaseApp: *catalogueEAappApp},
 			)
 			libraryController.Catalogue.Users = direwolfClient.DirewolfV1alpha1().Users(*namespace)
 			catalogueBaseChanged, err = libraryController.Catalogue.BaseAppChanges(appInformer)

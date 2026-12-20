@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<DiPManifest version="4.0">
+  <buildMetaData>
+    <gameVersion version="1.0.66.10000" />
+  </buildMetaData>
+  <contentIDs>
+    <contentID>1035052</contentID>
+    <contentID>196643</contentID>
+  </contentIDs>
+  <gameTitles>
+    <gameTitle locale="en_US">STAR WARS&#8482; Battlefront&#8482; II</gameTitle>
+  </gameTitles>
+  <runtime>
+    <launcher uid="1">
+      <filePath>[HKEY_LOCAL_MACHINE\SOFTWARE\EA Games\STAR WARS Battlefront II\Install Dir]starwarsbattlefrontii.exe</filePath>
+      <trial>0</trial>
+    </launcher>
+  </runtime>
+</DiPManifest>

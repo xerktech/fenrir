@@ -119,6 +119,34 @@ paths:
     Tests: `TestCatalogueArtDrawsBattlenetLogo`.
   - Art fetches send `artUserAgent`: Wikimedia answers Go's default User-Agent with 403.
   - Tests: `catalogue_battlenet_test.go` (fixture product.db in `testdata/catalogue`).
+- EA app (`--catalogue-eaapp-app`, store `eaapp`, XERK-4876): the scan reads each game folder's
+  `$games/eaapp/<folder>/__Installer/installerdata.xml` (EA's DiPManifest) on the games volume.
+  - Not a record in the prefix: where the client lists installed games is unrecorded until
+    XERK-4900 signs in (`eaapp.md`). Revisit this store once it is.
+  - A folder gets a product's App when one `contentID` equals the product's offer id and its
+    top-level files include the product's exe (any case): a download whose manifest landed
+    first gets none. The script archives each folder's `.exe` list beside its manifest
+    (`eaappExes`, named after the folder), NUL-separated: a name may hold a newline.
+  - The glob silently skips a game folder it can't search, which read as the game uninstalled
+    (QA). So each `eaapp/*` whose manifest is missing is `stat`ed (C locale): only ENOENT,
+    ENOTDIR or ELOOP at the message's end read as no game; anything else (EACCES, EIO) fails. Not `reachable`: it stops at a link, and the folder, `__Installer` or the
+    manifest may each be a link into an unreadable directory.
+  - `find` runs without `-L` (`-xtype f`): a `loop -> .` link failed every store's scan.
+  - `tar --hard-dereference`: a file archived twice (a linked alias folder) is otherwise a
+    hard-link entry, which `readTar` refuses, failing every store.
+  - Absent `eaapp` folder is no games; a manifest that is not UTF-8 XML, or one with no list,
+    fails the scan. Other offers are logged as a count and skipped.
+  - `parseInstallerData` drops a contentID over `eaappMaxContentID` bytes whole: unbounded
+    appends over text split by comments were quadratic (8 MiB ≈ an hour, QA). Its errors give
+    a line number only: Go's XML errors quote the file. `TestParseInstallerDataSplitTextIsLinear`.
+  - `eaappProducts` must equal `launch-eaapp`'s case list, ids, offers and exes alike
+    (`TestEAappProductsLaunchable`). Add a game to both at once. swbf2's offer and exe are
+    unverified (XERK-4900).
+  - As Battle.net's: syncApp sets `EAAPP_PRODUCT` beside `$DIREWOLF_LAUNCH_COMMAND`
+    (`/opt/direwolf/launch-eaapp <id>`), the base sets `spec.requireAppPod` (copies follow it),
+    and covers are fixed URLs in the table (Steam's capsule of the same game).
+  - Tests: `catalogue_eaapp_test.go` (fixture folders in `testdata/catalogue/games/eaapp`; their
+    `.exe` stand-ins are un-ignored in `.gitignore`).
 - The CRD rejects an empty `appAssetWebP` (the fake clientset doesn't): a catalogue App shows
   the base App's cover until its own is fetched.
 - A name held by a hand-made App is never overwritten; that game is skipped, with an error.

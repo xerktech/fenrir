@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -13,6 +14,7 @@ import (
 	"image/jpeg"
 	"image/png"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -71,6 +73,9 @@ const (
 	// battlenetProductEnv names a Battle.net catalogue App's game for the
 	// battlenet image's launch-battlenet, which never runs a shell line.
 	battlenetProductEnv = "BATTLENET_PRODUCT"
+	// eaappProductEnv names an EA app catalogue App's game for the eaapp
+	// image's launch-eaapp, as BATTLENET_PRODUCT does for Battle.net.
+	eaappProductEnv = "EAAPP_PRODUCT"
 
 	// A Library that reports more games than this is not believed: every one
 	// becomes an App CR.
@@ -172,6 +177,40 @@ var battlenetProducts = map[string]battlenetProduct{
 // battlenetUID is what a product.db uid may look like to be logged by name.
 var battlenetUID = regexp.MustCompile(`^[a-z0-9_.-]{1,32}$`)
 
+// eaappInstallerData is where an EA app game folder on the games volume
+// keeps its installer manifest (<games>/eaapp/<folder>/__Installer/...): the
+// EA app takes the game's contentID from it (XERK-4873). The scan reads these,
+// not an EA app record in the prefix: where the client lists installed games
+// is unrecorded until XERK-4900 signs in.
+const eaappInstallerData = "/__Installer/installerdata.xml"
+
+// eaappExes is the folder, in the scan's archive, of one file per EA app game
+// folder (named after it) listing the folder's top-level .exe files, each
+// ending in a NUL: a game gets an App only once its executable is there, so a download
+// whose manifest arrived first gets none.
+const eaappExes = "/direwolf-eaapp-exes/"
+
+// eaappProduct is an EA app game the catalogue makes an App for.
+type eaappProduct struct {
+	offer string   // the contentID its installerdata.xml lists, and launch-eaapp's offer id
+	exe   string   // its executable in the game folder, any case
+	title string   // Moonlight title
+	art   []string // fixed URLs on artHosts, best first: never from the Library's files
+}
+
+// eaappProducts are the games catalogued, by launch-eaapp's product name.
+// Only the products launch-eaapp accepts, with its offer ids and executables
+// (held equal by TestEAappProductsLaunchable): any other would be an App that
+// only ends its session. The name goes into a shell line and EAAPP_PRODUCT.
+// swbf2's offer id and executable are unverified until XERK-4900 (eaapp.md).
+var eaappProducts = map[string]eaappProduct{
+	// Steam's 600x900 library capsule of the same game (Steam app 1237950).
+	"swbf2": {"1035052", "starwarsbattlefrontii.exe", "STAR WARS Battlefront II", []string{
+		"https://shared.steamstatic.com/store_item_assets/steam/apps/1237950/library_600x900_2x.jpg",
+		"https://steamcdn-a.akamaihd.net/steam/apps/1237950/library_600x900_2x.jpg",
+	}},
+}
+
 // storeProductID is a Microsoft Store product ID (9P8MK4NC0LJB). It goes into
 // the Store catalog lookup's query string.
 var storeProductID = regexp.MustCompile(`^[0-9A-Z]{12}$`)
@@ -207,7 +246,8 @@ const steamFullyInstalled = 4
 // services and read the reply back as an App's box art.
 // RomM's covers come from its metadata sources (IGDB, SteamGridDB, libretro
 // thumbnails, MobyGames); Nexus's from the Microsoft Store and Xbox image CDNs;
-// Battle.net's from Blizzard's and Wikipedia's (battlenetProducts, fixed in code).
+// Battle.net's from Blizzard's and Wikipedia's (battlenetProducts, fixed in code);
+// the EA app's from Steam's (eaappProducts, fixed in code).
 var artHosts = []string{
 	"steamstatic.com", "akamaihd.net", "epicgames.com", "unrealengine.com", "gog-statics.com", "gog.com",
 	"igdb.com", "steamgriddb.com", "libretro.com", "mobygames.com",
@@ -228,6 +268,8 @@ type CatalogueOptions struct {
 	// BattlenetBaseApp names the App Battle.net (Blizzard) games are copied
 	// from.
 	BattlenetBaseApp string
+	// EAappBaseApp names the App EA app games are copied from.
+	EAappBaseApp string
 	// RomMBaseApp names the App RomM ROM entries are copied from. Only ever
 	// set on RomM's own Catalogue: a Catalogue syncs every store it has a
 	// base for, so the Library's would delete every RomM App as uninstalled.
@@ -237,7 +279,7 @@ type CatalogueOptions struct {
 // catalogueGame is one installed game found in the Library.
 type catalogueGame struct {
 	Store  string // v1alpha1types.CatalogueStore*
-	ID     string // Steam appid, Heroic appName, Nexus game ID or Battle.net uid
+	ID     string // Steam appid, Heroic appName, Nexus game ID, Battle.net uid or EA app product
 	Title  string
 	ArtURL []string // tried in order
 	// Logo is a Battle.net game's logo URL, drawn over the top of its art.
@@ -385,7 +427,8 @@ func (c *Catalogue) Scan(ctx context.Context, pod *corev1.Pod, artBudget time.Du
 // catalogueScanCommand tars every appmanifest in the default Steam library
 // and in library folders on the games volume (as steamDownloadsCommand looks
 // for downloads), plus Heroic's installed-games and library stores, Nexus's
-// launcher state and Battle.net's product.db. tar frames
+// launcher state, Battle.net's product.db, and each EA app game folder's
+// installerdata.xml with a list of the folder's .exe files. tar frames
 // each file with its size, and fails (exit 1) on a file that changed while
 // read, so a torn read fails the scan rather than parsing as fewer games.
 // Symlinks are followed (-h; tar would otherwise archive an empty entry); a
@@ -411,9 +454,33 @@ reachable() {
     echo "$p is not readable by $(id -un)" >&2; exit 1
   fi
 }
+# tmpdir makes the scratch directory for copies archived in place of a file.
+tmp=
+tmpdir() {
+  [ -n "$tmp" ] && return
+  tmp=$(mktemp -d) || exit 1
+  trap 'rm -rf "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+}
 # $5, Nexus's state, stays in "$@" with the other stores.
 max_manifest=$1 max_store=$2 home=$3 games=$4 nexus=$5; shift 4
-for f in "$@" "$home/.local/share/Steam/steamapps/x" "$games/x" "$games/steamapps/x"; do reachable "$f"; done
+for f in "$@" "$home/.local/share/Steam/steamapps/x" "$games/x" "$games/steamapps/x" "$games/eaapp/x"; do reachable "$f"; done
+# Every EA app game folder's manifest: the glob below silently skips one it
+# cannot reach, which would read as the game uninstalled. stat says why it
+# is missing, at any link or depth (the kernel resolves every link on the
+# way): only no such file (no game, a dangling link), not a directory (a
+# plain file) or a link loop read as no game there; anything else, such as
+# Permission denied or an I/O error, fails the scan. The error ends stat's
+# message, after the quoted path, so a folder's name cannot fake it.
+for d in "$games"/eaapp/*; do
+  f=$d/__Installer/installerdata.xml
+  [ -e "$f" ] && continue
+  err=$(LC_ALL=C stat -L -- "$f" 2>&1 >/dev/null)
+  case $err in
+    *": No such file or directory" | *": Not a directory" | *": Too many levels of symbolic links") ;;
+    *) echo "$f is not reachable by $(id -un)" >&2; exit 1 ;;
+  esac
+done
 # Only folders Steam lists as libraries must be readable: an unrelated one
 # (ext4's root-only lost+found) is none of the scan's business.
 # Steam keeps the list in config/ and copies it to steamapps/; read both, in
@@ -435,7 +502,7 @@ for lf in "$home/.local/share/Steam/config/libraryfolders.vdf" "$home/.local/sha
   for lib in $libs; do reachable "$lib/steamapps/x"; done
   set +f; unset IFS
 done
-set -- "$@" "$home"/.local/share/Steam/steamapps/appmanifest_*.acf "$games"/steamapps/appmanifest_*.acf "$games"/*/steamapps/appmanifest_*.acf
+set -- "$@" "$home"/.local/share/Steam/steamapps/appmanifest_*.acf "$games"/steamapps/appmanifest_*.acf "$games"/*/steamapps/appmanifest_*.acf "$games"/eaapp/*/__Installer/installerdata.xml
 for f do
   shift
   if [ ! -f "$f" ]; then
@@ -451,9 +518,7 @@ for f do
     # it, so blank it in a copy and archive that; the copy keeps the path's
     # tail, which is how the operator finds the file. Only a value with no
     # quote or escape is blanked, so the JSON stays as valid as it was.
-    tmp=$(mktemp -d) || exit 1
-    trap 'rm -rf "$tmp"' EXIT
-    trap 'exit 1' HUP INT TERM
+    tmpdir
     mkdir -p "$tmp/.config/xodus-nexus" || exit 1
     # LC_ALL=C and no capture group: GNU sed under the image's UTF-8 locale
     # took ~20s on 40 covers at the cap, and the scan has 25.
@@ -467,9 +532,27 @@ for f do
   n=$(wc -c < "$archived") || exit 1
   [ "$n" -gt "$max" ] && { echo "$f is $n bytes, over $max" >&2; exit 1; }
   set -- "$@" "$archived"
+  case $f in "$games"/eaapp/*/__Installer/installerdata.xml)
+    # The game folder's top-level .exe files (regular, or links to one), so a
+    # game whose manifest arrived before its executable (a download) gets no
+    # App. NUL-separated: a file name may hold a newline. The list is named
+    # after the folder; find fails on an unreadable folder. No -L: a link
+    # loop in a game folder is no reason to fail every store's scan.
+    dir=${f%/__Installer/installerdata.xml}
+    tmpdir
+    mkdir -p "$tmp/direwolf-eaapp-exes" || exit 1
+    exes=$tmp/direwolf-eaapp-exes/${dir##*/}
+    find "$dir" -mindepth 1 -maxdepth 1 -xtype f -iname '*.exe' -printf '%f\0' > "$exes" || exit 1
+    n=$(wc -c < "$exes") || exit 1
+    [ "$n" -gt "$max_manifest" ] && { echo "$dir lists $n bytes of .exe names, over $max_manifest" >&2; exit 1; }
+    set -- "$@" "$exes"
+    ;;
+  esac
 done
 [ $# -eq 0 ] && exit 0
-tar -chf - -- "$@"
+# --hard-dereference: a file archived twice (two links, or one reached through
+# a linked folder) would otherwise be a hard-link entry, which readTar refuses.
+tar -ch --hard-dereference -f - -- "$@"
 `, "sh", strconv.Itoa(catalogueMaxManifestBytes), strconv.Itoa(catalogueMaxStoreBytes), libraryHome, gamesPath,
 		nexusState, heroicLegendaryInstalled, heroicGOGInstalled, heroicLegendaryLibrary, heroicGOGLibrary, battlenetProductDB}
 }
@@ -538,6 +621,11 @@ func parseInstalls(files map[string][]byte) ([]catalogueGame, error) {
 		return nil, err
 	}
 	games = append(games, battlenet...)
+	eaapp, err := parseEAapp(files)
+	if err != nil {
+		return nil, err
+	}
+	games = append(games, eaapp...)
 	if len(games) > catalogueMaxGames {
 		return nil, fmt.Errorf("the Library reports %d games, more than the %d catalogued", len(games), catalogueMaxGames)
 	}
@@ -924,6 +1012,119 @@ func parseBattlenet(files map[string][]byte) ([]catalogueGame, error) {
 	return games, nil
 }
 
+// parseEAapp reads the EA app games on the games volume from each game
+// folder's installerdata.xml (eaappInstallerData) and its .exe list
+// (eaappExes). A folder whose manifest lists a product's offer id as a
+// contentID, and that holds the product's executable, gets that product's
+// App; any other is skipped. A manifest that is not XML fails the scan.
+func parseEAapp(files map[string][]byte) ([]catalogueGame, error) {
+	exes := map[string][]byte{}
+	for name, data := range files {
+		if i := strings.LastIndex(name, eaappExes); i >= 0 && !strings.Contains(name[i+len(eaappExes):], "/") {
+			exes[name[i+len(eaappExes):]] = data
+		}
+	}
+	found := map[string]bool{}
+	var unknown, incomplete int
+	for name, data := range files {
+		folder, ok := strings.CutSuffix(name, eaappInstallerData)
+		if !ok || path.Base(path.Dir(folder)) != "eaapp" {
+			continue
+		}
+		folder = path.Base(folder)
+		ids, err := parseInstallerData(data)
+		if err != nil {
+			return nil, fmt.Errorf("parsing the EA app installerdata.xml of a game folder: %w", err)
+		}
+		list, listed := exes[folder]
+		if !listed {
+			return nil, errors.New("an EA app game folder has no .exe list")
+		}
+		matched := false
+		for id, p := range eaappProducts {
+			if !slices.Contains(ids, p.offer) {
+				continue
+			}
+			matched = true
+			if slices.ContainsFunc(strings.Split(string(list), "\x00"), func(e string) bool { return strings.EqualFold(e, p.exe) }) {
+				found[id] = true
+			} else {
+				incomplete++
+			}
+		}
+		if !matched {
+			unknown++
+		}
+	}
+	if unknown > 0 || incomplete > 0 {
+		klog.Infof("Catalogue: skipping %d EA app game folders launch-eaapp does not play and %d without their game's executable", unknown, incomplete)
+	}
+	var games []catalogueGame
+	for _, id := range slices.Sorted(maps.Keys(found)) {
+		p := eaappProducts[id]
+		games = append(games, catalogueGame{Store: v1alpha1types.CatalogueStoreEAapp, ID: id, Title: p.title, ArtURL: p.art})
+	}
+	return games, nil
+}
+
+// eaappMaxContentID bounds a contentID the parser keeps: offer ids are a few
+// digits, and appending a hostile file's many small text tokens without a
+// bound is quadratic (an 8 MiB file ran for an hour, QA).
+const eaappMaxContentID = 64
+
+// parseInstallerData returns the contentID values of an EA installerdata.xml
+// (DiPManifest: contentIDs/contentID, wherever they sit). It walks tokens
+// without recursing, so nesting cannot overflow the stack. Its errors give a
+// line number only: Go's XML errors quote names and text from the file.
+func parseInstallerData(data []byte) ([]string, error) {
+	d := xml.NewDecoder(bytes.NewReader(data))
+	d.Entity = xml.HTMLEntity
+	d.CharsetReader = func(charset string, r io.Reader) (io.Reader, error) {
+		switch strings.ToLower(charset) {
+		case "utf-8", "utf8", "us-ascii":
+			return r, nil
+		}
+		return nil, errors.New("not UTF-8")
+	}
+	var ids []string
+	var id []byte
+	in, root, over := false, false, false
+	for {
+		tok, err := d.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			if line, _ := d.InputPos(); line > 0 {
+				return nil, fmt.Errorf("not well-formed UTF-8 XML (line %d)", line)
+			}
+			return nil, errors.New("not well-formed UTF-8 XML")
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			root = true
+			in = strings.EqualFold(t.Name.Local, "contentID")
+			id, over = id[:0], false
+		case xml.CharData:
+			// A value over the bound is dropped whole, never cut to fit.
+			if in && !over {
+				if over = len(id)+len(t) > eaappMaxContentID; !over {
+					id = append(id, t...)
+				}
+			}
+		case xml.EndElement:
+			if in && !over {
+				ids = append(ids, strings.TrimSpace(string(id)))
+			}
+			in = false
+		}
+	}
+	if !root {
+		return nil, errors.New("no root element")
+	}
+	return ids, nil
+}
+
 // parseBattlenetInstall reads a ProductInstall's uid and whether its
 // install has completed (cached_product_state.base_product_state.installed).
 // A known field in another wire type than the schema's is a file this parser
@@ -1081,7 +1282,7 @@ func catalogueMoonlightID(store, id string) int {
 }
 
 // launchCommand is the shell command line that starts the game. IDs are
-// checked (numeric, heroicAppName, nexusGameID, battlenetProducts) before they get here.
+// checked (numeric, heroicAppName, nexusGameID, battlenetProducts, eaappProducts) before they get here.
 func launchCommand(game *catalogueGame) string {
 	switch game.Store {
 	case v1alpha1types.CatalogueStoreRomM:
@@ -1096,6 +1297,9 @@ func launchCommand(game *catalogueGame) string {
 		// For the record: the battlenet image's startup reads the uid from
 		// BATTLENET_PRODUCT (set by syncApp), so it never joins a shell line.
 		return "/opt/direwolf/launch-battlenet " + game.ID
+	case v1alpha1types.CatalogueStoreEAapp:
+		// As Battle.net's: launch-eaapp reads EAAPP_PRODUCT (set by syncApp).
+		return "/opt/direwolf/launch-eaapp " + game.ID
 	}
 	runner := "legendary"
 	if game.Store == v1alpha1types.CatalogueStoreGOG {
@@ -1196,6 +1400,7 @@ func (o CatalogueOptions) baseApps() []struct {
 		{o.RomMBaseApp, []string{v1alpha1types.CatalogueStoreRomM}},
 		{o.NexusBaseApp, []string{v1alpha1types.CatalogueStoreNexus}},
 		{o.BattlenetBaseApp, []string{v1alpha1types.CatalogueStoreBattlenet}},
+		{o.EAappBaseApp, []string{v1alpha1types.CatalogueStoreEAapp}},
 	}
 }
 
@@ -1372,6 +1577,10 @@ func catalogueGameOf(app *v1alpha1types.App) (catalogueGame, error) {
 		if _, ok := battlenetProducts[game.ID]; !ok {
 			return game, errors.New("its catalogue ID is not a catalogued Battle.net product")
 		}
+	case v1alpha1types.CatalogueStoreEAapp:
+		if _, ok := eaappProducts[game.ID]; !ok {
+			return game, errors.New("its catalogue ID is not a catalogued EA app product")
+		}
 	default:
 		if !heroicAppName.MatchString(game.ID) {
 			return game, errors.New("its catalogue ID is not a valid Heroic appName")
@@ -1479,6 +1688,9 @@ func (c *Catalogue) syncApp(ctx, artCtx context.Context, base *v1alpha1types.App
 		ctr.Env = setEnv(ctr.Env, LaunchCommandEnv, launchCommand(game))
 		if game.Store == v1alpha1types.CatalogueStoreBattlenet {
 			ctr.Env = setEnv(ctr.Env, battlenetProductEnv, game.ID)
+		}
+		if game.Store == v1alpha1types.CatalogueStoreEAapp {
+			ctr.Env = setEnv(ctr.Env, eaappProductEnv, game.ID)
 		}
 	}
 

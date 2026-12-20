@@ -145,6 +145,8 @@ controllers:
           #   --catalogue-nexus-app=<base App for Xodus Nexus (Microsoft Store) games>
           #   --catalogue-battlenet-app=<base App for Battle.net games: the battlenet
           #     image, spec.requireAppPod; launch-battlenet reads $BATTLENET_PRODUCT>
+          #   --catalogue-eaapp-app=<base App for EA app games: the eaapp image,
+          #     spec.requireAppPod; launch-eaapp reads $EAAPP_PRODUCT>
           # RomM ROMs (one App per playable ROM, a RetroArch session) are off
           # unless --romm-url is set; the base App is examples/retroarch.yaml,
           # and the token (a RomM client API token with roms.read) is
