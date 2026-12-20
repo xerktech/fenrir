@@ -223,6 +223,9 @@ paths:
   - A listed download counts only while it progresses (files in steamapps/downloading or the
     Heroic store change, or the pod receives `libraryDownloadMinBytes`) within
     `libraryDownloadStallTimeout`. Paused downloads and stale Steam entries stay listed forever.
+    - An EA app download is listed by its game folder under `<games>/eaapp` while it holds
+      `*_DiP_Staged` files (XERK-4878): unlisted, none ever kept the Library up.
+      Links are skipped. Tests: `TestSteamDownloadsCommand`, `TestLibraryIdleRule`.
     - Received bytes are the only progress signal for Heroic: its store is not known to change
       while downloading. Unverified against real paused downloads (no launcher data on talos04).
     - Progress state is in memory on the leader; a new leader starts the stall clock afresh.

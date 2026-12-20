@@ -236,6 +236,9 @@ func TestLibraryIdleRule(t *testing.T) {
 			heroic: `{"queue":[],"finished":[{}]}`, wantStopped: true, wantShutdown: true},
 		{name: "idle, Steam downloading", lastActivity: time.Hour, ready: true,
 			steam: steamDownloading, wantRequeue: libraryCheckInterval},
+		{name: "idle, EA app downloading", lastActivity: time.Hour, ready: true,
+			steam: "eaapp STAR WARS Battlefront II\nfiles eaapp/STAR WARS Battlefront II 1 2\nrx 1000\n",
+			wantRequeue: libraryCheckInterval},
 		{name: "idle, empty Steam download dir", lastActivity: time.Hour, ready: true,
 			steam: "files /games/steamapps/downloading 1 0\nrx 1000\n", wantStopped: true, wantShutdown: true},
 		{name: "idle, unparseable download state", lastActivity: time.Hour, ready: true,
@@ -383,6 +386,23 @@ func TestSteamDownloadsCommand(t *testing.T) {
 	write(filepath.Join(netDir, "eth0", "statistics", "tx_bytes"), "5678\n")
 	chunk := filepath.Join(downloading, "570", "chunk")
 	write(chunk, "a")
+	// EA app: a folder mid-download holds _DiP_Staged files (here one level
+	// down, as __Installer's are); an installed one and a link hold none
+	// that count.
+	eaDownloading := filepath.Join(games, "eaapp", "STAR WARS Battlefront II")
+	elsewhere := t.TempDir()
+	for _, dir := range []string{filepath.Join(eaDownloading, "__Installer"), filepath.Join(games, "eaapp", "Installed")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staged := filepath.Join(eaDownloading, "__Installer", "installerdata.xml_DiP_Staged")
+	write(staged, "a")
+	write(filepath.Join(games, "eaapp", "Installed", "game.exe"), "a")
+	write(filepath.Join(elsewhere, "x_DiP_Staged"), "a")
+	if err := os.Symlink(elsewhere, filepath.Join(games, "eaapp", "Link")); err != nil {
+		t.Fatal(err)
+	}
 
 	run := func() downloadState {
 		t.Helper()
@@ -402,6 +422,9 @@ func TestSteamDownloadsCommand(t *testing.T) {
 	if want := []string{downloading + "/570"}; !slices.Equal(before.entries, want) {
 		t.Errorf("entries = %q, want %q", before.entries, want)
 	}
+	if want := []string{"STAR WARS Battlefront II"}; !slices.Equal(before.eaapp, want) {
+		t.Errorf("EA app downloads = %q, want %q", before.eaapp, want)
+	}
 	if before.rxBytes != 1234 || before.txBytes != 5678 {
 		t.Errorf("rx, tx = %d, %d; want 1234, 5678 (lo excluded)", before.rxBytes, before.txBytes)
 	}
@@ -411,6 +434,17 @@ func TestSteamDownloadsCommand(t *testing.T) {
 	write(chunk, "ab")
 	if after := run(); after.files == before.files {
 		t.Error("a grown download file left the files checksum unchanged")
+	}
+	before = run()
+	write(staged, "ab")
+	if after := run(); after.files == before.files {
+		t.Error("a grown EA app staged file left the files checksum unchanged")
+	}
+	if err := os.Remove(staged); err != nil {
+		t.Fatal(err)
+	}
+	if after := run(); len(after.eaapp) != 0 {
+		t.Errorf("EA app folder with no staged files listed: %q", after.eaapp)
 	}
 }
 
