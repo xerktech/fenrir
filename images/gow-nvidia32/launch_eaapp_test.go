@@ -436,7 +436,7 @@ func TestEAappMachineIDMatchesLibrary(t *testing.T) {
 	// The Library's id is set in its final stage, the one its pods run.
 	libStages := strings.Split(string(library), "\nFROM ")
 	libFinal := libStages[len(libStages)-1]
-	var ids []string
+	ids := make([]string, 0, 2)
 	for name, stage := range map[string]string{"Library": libFinal, "eaapp": dockerfileStage(t, "game-session AS eaapp")} {
 		m := pin.FindAllStringSubmatch(stage, -1)
 		if len(m) != 1 {
