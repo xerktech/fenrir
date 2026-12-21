@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -418,5 +419,35 @@ func TestEAappImageStartsLaunchEAapp(t *testing.T) {
 	// sway's exec line is a shell line: nothing from the App's env may join it.
 	if !strings.HasSuffix(string(startup), "\nlauncher /opt/direwolf/launch-eaapp\n") {
 		t.Error("eaapp-startup-app.sh must end with a bare `launcher /opt/direwolf/launch-eaapp`")
+	}
+}
+
+// The EA app's stored sign-in decrypts only under the machine id it was made
+// under (XERK-4878): Wine falls back to /etc/machine-id for it. The session
+// runs the Library's prefix, so the eaapp stage pins the Library's id, and
+// both write both files Wine and dbus read.
+func TestEAappMachineIDMatchesLibrary(t *testing.T) {
+	pin := regexp.MustCompile(`(?m)^ARG MACHINE_ID=([0-9a-f]{32})$`)
+	write := `RUN mkdir -p /var/lib/dbus && printf '%s\n' "${MACHINE_ID}" | tee /etc/machine-id > /var/lib/dbus/machine-id`
+	library, err := os.ReadFile("../library/Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The Library's id is set in its final stage, the one its pods run.
+	libStages := strings.Split(string(library), "\nFROM ")
+	libFinal := libStages[len(libStages)-1]
+	var ids []string
+	for name, stage := range map[string]string{"Library": libFinal, "eaapp": dockerfileStage(t, "game-session AS eaapp")} {
+		m := pin.FindAllStringSubmatch(stage, -1)
+		if len(m) != 1 {
+			t.Fatalf("%s stage: %d MACHINE_ID pins, want 1", name, len(m))
+		}
+		if !strings.Contains(stage, write) {
+			t.Errorf("%s stage does not write the machine id to both files", name)
+		}
+		ids = append(ids, m[0][1])
+	}
+	if ids[0] != ids[1] {
+		t.Errorf("machine ids differ: %q, %q", ids[0], ids[1])
 	}
 }
