@@ -423,9 +423,9 @@ func TestEAappImageStartsLaunchEAapp(t *testing.T) {
 }
 
 // The EA app's stored sign-in decrypts only under the machine id it was made
-// under (XERK-4878): Wine falls back to /etc/machine-id for it. The session
-// runs the Library's prefix, so the eaapp stage pins the Library's id, and
-// both write both files Wine and dbus read.
+// under (XERK-4878): Wine reports /var/lib/dbus/machine-id as the machine
+// UUID to a non-root user. The session runs the Library's prefix, so the
+// eaapp stage pins the Library's id; both write /etc/machine-id too.
 func TestEAappMachineIDMatchesLibrary(t *testing.T) {
 	pin := regexp.MustCompile(`(?m)^ARG MACHINE_ID=([0-9a-f]{32})$`)
 	write := `RUN mkdir -p /var/lib/dbus && printf '%s\n' "${MACHINE_ID}" | tee /etc/machine-id > /var/lib/dbus/machine-id`

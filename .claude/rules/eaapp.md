@@ -165,9 +165,10 @@ EA account was available to the session. "Open" lists what still needs one.
   machine identity logs `User Data Storage error: type=[DataDecryptError]` 0.3s into its start,
   discards the login (`user.lgin.ckdiscard`), shows the sign-in page and rewrites the store:
   the Library is then signed out too. A launch waits on `enterAwaitingAuth` until the timeout.
-- The input is the machine id: uid 1000 can't read the DMI UUID, so Wine reports
-  `/var/lib/dbus/machine-id` (and `/etc/machine-id`) instead. Replacing only `/etc` kept it;
-  replacing both broke it. Hostname, MAC, pod IP and filesystem don't count (scratch copies).
+- The input is the machine id: a non-root user can't read the DMI UUID (0400 root), so Wine
+  reports `/var/lib/dbus/machine-id` as the machine UUID (`wmic csproduct get uuid`), never
+  `/etc/machine-id`; without the file it reports `deaddead-…`. Replacing only `/etc` kept the
+  sign-in; replacing both broke it. Hostname, MAC, pod IP and filesystem don't count.
 - So both images pin one id, the Library base's own (`ARG MACHINE_ID`, both files):
   `TestEAappMachineIDMatchesLibrary`. Changing it signs everyone out once.
 - GPU: not ruled out. The scratch pods' Wine saw no NVIDIA adapter; telemetry `machineId`
