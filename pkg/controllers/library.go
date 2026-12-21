@@ -773,31 +773,46 @@ func (c *LibraryController) downloadProgressing(uid types.UID, files string, rx,
 // Steam library and in library folders on the games volume (at its root or
 // one directory down, e.g. <games>/SteamLibrary); "files <dir> <checksum>"
 // over each such dir's file names, sizes and mtimes; and "rx <bytes>" and
-// "tx <bytes>" per network interface but lo. An EA app game folder
-// (<games>/eaapp/<game>) still downloading holds `<file>_DiP_Staged` files
-// until its install completes (seen live, XERK-4878): each such folder gets
-// "eaapp <name>" (unprintable bytes as ?, so a folder name can't forge a
-// line) and a "files" line over its staged files. The pod has its own network namespace, so those
-// are its bytes alone; lo carries the whole nginx↔Selkies stream, so it
-// must stay excluded or every open tab would count as download progress.
+// "tx <bytes>" per network interface but lo. The pod has its own network
+// namespace, so those are its bytes alone; lo carries the whole
+// nginx↔Selkies stream, so it must stay excluded or every open tab would
+// count as download progress.
+//
+// An EA app game folder (<games>/eaapp/<game>) still downloading holds
+// `<file>_DiP_Staged` files until its install completes (seen live,
+// XERK-4878): each such folder gets "eaapp <name>" and a "files" line over
+// its staged files. Names are printed with unprintable bytes as ?, through
+// printf, never echo, so none can forge a line.
 func steamDownloadsCommand(gamesPath string) []string {
 	return []string{"sh", "-c", `
+# Names come from the user-writable home and games volume: print them with
+# printf '%s' (dash's echo expands backslash escapes) and unprintable bytes
+# as ?, so no name can forge or swallow a line.
+clean() { printf '%s' "$1" | tr -c '[:print:]' '?'; }
 for d in "$1/.local/share/Steam/steamapps/downloading" "$2/steamapps/downloading" "$2"/*/steamapps/downloading; do
   [ -d "$d" ] || continue
-  ls -A "$d" | sed "s|^|entry $d/|"
-  echo "files $d $(find "$d" -printf '%P %s %T@\n' | cksum)"
+  for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+    [ -e "$e" ] || [ -L "$e" ] || continue
+    printf 'entry %s\n' "$(clean "$e")"
+  done
+  printf 'files %s %s\n' "$(clean "$d")" "$(find "$d" -printf '%P %s %T@\n' | cksum)"
 done
-for d in "$2"/eaapp/*/; do
-  [ -d "$d" ] && [ ! -L "${d%/}" ] || continue
-  [ -n "$(find "$d" -name '*_DiP_Staged' -print -quit)" ] || continue
-  n=${d%/}; n=${n##*/}
-  echo "eaapp $(printf '%s' "$n" | tr -c '[:print:]' '?')"
-  echo "files eaapp/$(printf '%s' "$n" | tr -c '[:print:]' '?') $(find "$d" -name '*_DiP_Staged' -printf '%P %s %T@\n' | cksum)"
-done
+# The folder is the desktop user's: never walk it through a link (to /, a
+# find over the whole node every minute).
+if [ -d "$2/eaapp" ] && [ ! -L "$2/eaapp" ]; then
+  for d in "$2"/eaapp/*/; do
+    d=${d%/}
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [ -n "$(find "$d" -type f -name '*_DiP_Staged' -print -quit)" ] || continue
+    n=$(clean "${d##*/}")
+    printf 'eaapp %s\n' "$n"
+    printf 'files eaapp/%s %s\n' "$n" "$(find "$d" -type f -name '*_DiP_Staged' -printf '%P %s %T@\n' | cksum)"
+  done
+fi
 for f in "$3"/*/statistics; do
   case "$f" in */lo/*) continue ;; esac
-  echo "rx $(cat "$f/rx_bytes")"
-  echo "tx $(cat "$f/tx_bytes")"
+  printf 'rx %s\n' "$(cat "$f/rx_bytes")"
+  printf 'tx %s\n' "$(cat "$f/tx_bytes")"
 done
 exit 0
 `, "sh", libraryHome, gamesPath, "/sys/class/net"}
