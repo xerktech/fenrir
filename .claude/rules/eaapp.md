@@ -155,13 +155,29 @@ EA account was available to the session. "Open" lists what still needs one.
   `AppData\Local\Electronic Arts\EA Desktop\` (`cookie.ini`, `user_<id>.ini`). Never print them.
 - Library pod listeners after sign-in, mid-download: 127.0.0.1:3215/3216/3217 only (the EA app);
   the pod is not host-networked.
-- Open: sign-in across a Library restart, the Moonlight launch, pad, video/audio, duplicate
-  clients, white Wine windows, `/resume`, quit, and App-pod loopback while the game runs.
+- The sign-in survives a Library restart (`DesktopFSM[authenticated]` with no page).
+- Open: the Moonlight launch, pad, video/audio, duplicate clients, white Wine windows,
+  `/resume`, quit, and App-pod loopback while the game runs.
+
+## Machine-bound sign-in (XERK-4878)
+
+- The client encrypts its stored sign-in with a key from the machine. A session in another
+  machine identity logs `User Data Storage error: type=[DataDecryptError]` 0.3s into its start,
+  discards the login (`user.lgin.ckdiscard`), shows the sign-in page and rewrites the store:
+  the Library is then signed out too. A launch waits on `enterAwaitingAuth` until the timeout.
+- The input is the machine id: a non-root user can't read the DMI UUID (0400 root), so Wine
+  reports `/var/lib/dbus/machine-id` as the machine UUID (`wmic csproduct get uuid`), never
+  `/etc/machine-id`; without the file it reports `deaddead-…`. Replacing only `/etc` kept the
+  sign-in; replacing both broke it. Hostname, MAC, pod IP and filesystem don't count.
+- So both images pin one id, the Library base's own (`ARG MACHINE_ID`, both files):
+  `TestEAappMachineIDMatchesLibrary`. Changing it signs everyone out once.
+- GPU: not ruled out. The scratch pods' Wine saw no NVIDIA adapter; telemetry `machineId`
+  (`hardware_profile`) differs between Library and session, and EA's GPU name does too.
+- Test a change on a copy of the prefix taken while the Library is signed in, never after a
+  failed session (its store is already rewritten). Cut DNS so no copy uses the token.
 
 ## Open (needs an EA Play account; XERK-4900)
 
-- Sign-in token location and whether "Keep me signed in" (checked by default) survives a
-  restart. Never print it.
 - Installed-games record (file + format), and SWBF2's offer id. The catalogue reads each game
   folder's `__Installer/installerdata.xml` meanwhile (`catalogue.md`); check that it lists the
   offer id `launch-eaapp` sends.

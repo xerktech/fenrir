@@ -102,6 +102,15 @@ RUN set -eu; \
 
 FROM lscr.io/linuxserver/steam:latest@sha256:d1c9f2c6d522169f6dcede9b17076c0e31ddbc5f9c4a102562cecddfe2d4ecdb
 
+# The EA app encrypts its stored sign-in with a key from the machine UUID Wine
+# reports, which is /var/lib/dbus/machine-id: the desktop user isn't root, so
+# the DMI UUID (0400 root) is unreadable. Game sessions run the same prefix in
+# another image, so both pin this one value (XERK-4878): any other id discards
+# the sign-in. /etc/machine-id gets it too, to keep the two files equal. It is
+# the id this base image shipped with, so sign-ins made before the pin stay valid.
+ARG MACHINE_ID=aecf9440c05b4991a57592134fc12561
+RUN mkdir -p /var/lib/dbus && printf '%s\n' "${MACHINE_ID}" | tee /etc/machine-id > /var/lib/dbus/machine-id
+
 # The baseline: init-heroic-update installs a newer release at pod start.
 # Renovate bumps the SHA256 with the version (github-release-attachments
 # hashes the new release's matching asset); a mismatch fails the build.

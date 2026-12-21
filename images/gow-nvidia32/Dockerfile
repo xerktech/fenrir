@@ -228,6 +228,10 @@ RUN for lib in libfreetype.so.6 libfontconfig.so.1 libldap.so.2; do \
 # VC++ redists are 32-bit (XERK-4873): the i386 set Battle.net needs, which
 # heroic already has, is checked as there.
 FROM game-session AS eaapp
+# The Library's machine id (images/library/Dockerfile, XERK-4878): the EA app's
+# stored sign-in only decrypts under it.
+ARG MACHINE_ID=aecf9440c05b4991a57592134fc12561
+RUN mkdir -p /var/lib/dbus && printf '%s\n' "${MACHINE_ID}" | tee /etc/machine-id > /var/lib/dbus/machine-id
 COPY --from=proton-cachyos /opt/proton-cachyos /opt/proton-cachyos
 COPY --chmod=755 root/opt/direwolf/launch-eaapp /opt/direwolf/launch-eaapp
 COPY --chmod=755 root/opt/gow/eaapp-startup-app.sh /opt/gow/startup-app.sh
