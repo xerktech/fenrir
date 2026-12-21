@@ -135,6 +135,29 @@ EA account was available to the session. "Open" lists what still needs one.
   EABackgroundService, cef). They hold telemetry; treat them as private.
 - Per user: `AppData\Local\Electronic Arts\EA Desktop\` (CEF, OfflineCache, cloudsync).
 
+## Live acceptance (XERK-4878, talos04, 2026-12-20; in progress)
+
+- Signed in at the Library (a person with EA Play); `machine.downloadinplacedir` stayed
+  `Z:\games\eaapp\` after sign-in, and SWBF2's install went to
+  `/games/eaapp/STAR WARS Battlefront II` with no folder picked by hand.
+- EA's own ids for SWBF2: offer `Origin.OFR.50.0002148`, software `Origin.SFT.50.0000560`, slug
+  `star-wars-battlefront-2` (`EADesktop.log` `initiateDownload`). Its `installerdata.xml` lists
+  contentID `1035052` and exe `starwarsbattlefrontii.exe`, so the catalogue's match holds.
+  Whether `origin2://…offerIds=1035052` launches it (vs the `Origin.OFR` id): open.
+- A download stages every file as `<file>_DiP_Staged` in the game folder, `__Installer`'s
+  included, so the catalogue sees no game until it unstages. `ProgramData\EA Desktop\
+  InstallData\<game>\base-<software id>\` holds the download's journals (`*.eajrn`, maps).
+- The catalogue made `eaapp-swbf2` with cover art from a live install (15:17 UTC).
+- The Library's idle check did not count EA downloads; it now lists folders holding staged
+  files (`library.md`). Whether a whole install keeps staged files to the end: open.
+- Prefix files after sign-in: all 644/755, owned by abc. Session material sits in
+  `ProgramData\EA Desktop\<sha256-named>\` (`IQ`, `CATS2`, `IS`, `NS`) and
+  `AppData\Local\Electronic Arts\EA Desktop\` (`cookie.ini`, `user_<id>.ini`). Never print them.
+- Library pod listeners after sign-in, mid-download: 127.0.0.1:3215/3216/3217 only (the EA app);
+  the pod is not host-networked.
+- Open: sign-in across a Library restart, the Moonlight launch, pad, video/audio, duplicate
+  clients, white Wine windows, `/resume`, quit, and App-pod loopback while the game runs.
+
 ## Open (needs an EA Play account; XERK-4900)
 
 - Sign-in token location and whether "Keep me signed in" (checked by default) survives a
