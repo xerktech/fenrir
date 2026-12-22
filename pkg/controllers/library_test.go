@@ -1217,8 +1217,8 @@ func TestLibraryPodGPUClaim(t *testing.T) {
 		}
 	}
 	// Without CDI's /usr/lib/gbm first, Selkies drops to an X11 desktop.
-	if !strings.HasPrefix(gbm, "/usr/lib/gbm:") {
-		t.Errorf("Library GBM_BACKENDS_PATH = %q, want CDI's /usr/lib/gbm first", gbm)
+	if want := "/usr/lib/gbm:/usr/lib/x86_64-linux-gnu/gbm"; gbm != want {
+		t.Errorf("Library GBM_BACKENDS_PATH = %q, want %q (CDI's first, as the session Apps)", gbm, want)
 	}
 	// Each library's pod gets its own claim from the template, never a shared one.
 	own := f.library.buildPod(LibraryRef{Owner: "sam", HomePVC: "home-sam", GamesPVC: "games-sam"})
