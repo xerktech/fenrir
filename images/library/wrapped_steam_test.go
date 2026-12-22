@@ -42,8 +42,21 @@ func newSteamDesktop(t *testing.T) *steamDesktop {
 	}
 	// A cold start carries wrapped-steam's preloads; a hand-off to a running
 	// client does not, and returns at once as the real client's does.
-	writeStub(t, filepath.Join(bin, "steam"), `if [ -n "$LD_PRELOAD" ]; then echo cold >>"$LOG"; sleep "$STEAM_LIFE"
+	writeStub(t, filepath.Join(bin, "steam"), `if [ -n "$LD_PRELOAD" ]; then echo cold >>"$LOG"; "$CLIENT" "$STEAM_LIFE"; :
 else echo "handoff $*" >>"$LOG"; fi`)
+	// The client itself, whose command line starts with its own path.
+	client := filepath.Join(d.dir, "client", "steam")
+	if err := os.Mkdir(filepath.Dir(client), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(sleep, client); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLIENT", client)
 	writeStub(t, filepath.Join(bin, "wrapped-heroic"), `echo heroic >>"$LOG"; sleep "$HEROIC_LIFE"`)
 	// Logs Steam's preloads or the launch lock if it inherited either.
 	writeStub(t, filepath.Join(bin, "xodus-nexus"), `echo nexus >>"$LOG"
@@ -199,8 +212,9 @@ func TestWrappedSteamHandsOffWhileSteamShStarts(t *testing.T) {
 	d := newSteamDesktop(t)
 	// Valve's launcher runs steam.sh before any process is named steam.
 	sh := filepath.Join(d.dir, "bin", "steam.sh")
-	writeStub(t, sh, `sleep 5`)
-	bootstrap := exec.CommandContext(t.Context(), sh)
+	writeStub(t, sh, `sleep 2; echo client >>"$LOG"; "$CLIENT" 5; :`)
+	bootstrap := exec.CommandContext(t.Context(), "bash", sh) //nolint:gosec // the test's own stub
+	bootstrap.Env = append(os.Environ(), "LOG="+d.log)
 	if err := bootstrap.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -209,8 +223,9 @@ func TestWrappedSteamHandsOffWhileSteamShStarts(t *testing.T) {
 	// Only a cold launch clears the CEF debug flag; a hand-off starts nothing.
 	flag := writeCEFDebugFlag(t, d.home, ".local/share/Steam")
 	d.start("steam://open/games")()
-	if calls := d.calls(); count(calls, "cold") != 0 || count(calls, "handoff") != 1 {
-		t.Errorf("calls %q: want the launch handed to the starting client", calls)
+	// Handed over earlier, it could replace the starting Steam (XERK-5203).
+	if calls := d.calls(); len(calls) != 3 || calls[0] != "client" || calls[1] != "handoff" {
+		t.Errorf("calls %q: want the launch handed over once the client is up", calls)
 	}
 	if _, err := os.Lstat(flag); err != nil {
 		t.Errorf("a hand-off touched the CEF debug flag: %v", err)

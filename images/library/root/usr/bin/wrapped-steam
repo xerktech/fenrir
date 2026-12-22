@@ -23,8 +23,21 @@ mkdir -p "${LOG_DIR}"
 steam_running() {
   pgrep -x 'steam|steam\.sh' >/dev/null || pgrep -f '^[^ ]*sh [^ ]*/steam\.sh( |$)' >/dev/null
 }
+# Hands the request over, or returns if Steam went away. While only steam.sh
+# runs there is no client to take it: a second launcher then could replace the
+# first, without the arguments and preloads set below. So wait for the client,
+# by its command line: the /usr/bin/steam script is a process named steam too.
+hand_off() {
+  local i
+  for ((i = 0; i < 20; i++)); do
+    pgrep -f '^[^ ]*/steam( |$)' >/dev/null && break
+    steam_running || return 0
+    sleep 0.5
+  done
+  exec /usr/bin/steam "$@" 9>&-
+}
 if steam_running; then
-  exec /usr/bin/steam "$@"
+  hand_off "$@"
 fi
 
 # Two cold launches at once (a double-click in the start menu) would both pass
@@ -35,7 +48,7 @@ fi
 exec 9>"/tmp/wrapped-steam-$(id -u).lock"
 flock -w 30 9 || echo "wrapped-steam: no launch lock (timed out or unavailable), starting anyway" >&2
 if steam_running; then
-  exec /usr/bin/steam "$@" 9>&-
+  hand_off "$@"
 fi
 
 # The home's ~/Desktop copy of steam.desktop predates this image and names
