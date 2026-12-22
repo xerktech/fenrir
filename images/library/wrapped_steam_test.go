@@ -34,15 +34,23 @@ func newSteamDesktop(t *testing.T) *steamDesktop {
 	// starting after the test ends, and a guard's flock recreates its lock
 	// file mid-RemoveAll ("directory not empty", seen in CI under -race).
 	t.Cleanup(func() { killUnder(t, d.dir) })
+	t.Cleanup(func() {
+		if b, _ := os.ReadFile(d.log); strings.Contains(string(b), "bare") {
+			t.Errorf("calls %q: Steam started without the wrapper's arguments or preloads", b)
+		}
+	})
 	d.home = filepath.Join(d.dir, "home")
 	d.log = filepath.Join(d.dir, "log")
 	bin := filepath.Join(d.dir, "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// A cold start carries wrapped-steam's preloads; a hand-off to a running
-	// client does not, and returns at once as the real client's does.
-	writeStub(t, filepath.Join(bin, "steam"), `if [ -n "$LD_PRELOAD" ]; then echo cold >>"$LOG"; "$CLIENT" "$STEAM_LIFE"; :
+	// Only a cold start writes steam.log; a hand-off to a running client
+	// returns at once as the real one does. Either may end up as the Steam that
+	// runs, so both need the arguments and preloads (XERK-5203).
+	writeStub(t, filepath.Join(bin, "steam"), `case "$LD_PRELOAD $*" in
+*_interposer_32.so:*" -no-cef-sandbox"*) ;; *) echo "bare $*" >>"$LOG" ;; esac
+if [ "$(readlink "/proc/$$/fd/1")" = "$HOME/.local/state/library/steam.log" ]; then echo cold >>"$LOG"; "$CLIENT" "$STEAM_LIFE"; :
 else echo "handoff $*" >>"$LOG"; fi`)
 	// The client itself, whose command line starts with its own path.
 	client := filepath.Join(d.dir, "client", "steam")
@@ -70,6 +78,7 @@ else echo "handoff $*" >>"$LOG"; fi`)
 	}
 	patched := strings.NewReplacer(
 		"/usr/bin/steam ", filepath.Join(bin, "steam")+" ",
+		"/usr/bin/steam)", filepath.Join(bin, "steam")+")", // steam_running's pattern
 		"/usr/bin/wrapped-heroic ", filepath.Join(bin, "wrapped-heroic")+" ",
 		"/usr/bin/xodus-nexus ", filepath.Join(bin, "xodus-nexus")+" ",
 		"/usr/bin/bwrap ", filepath.Join(bin, "bwrap")+" ",
@@ -208,27 +217,45 @@ func TestWrappedSteamLockOutlivesNoLaunch(t *testing.T) {
 	}
 }
 
-func TestWrappedSteamHandsOffWhileSteamShStarts(t *testing.T) {
-	d := newSteamDesktop(t)
-	// Valve's launcher runs steam.sh before any process is named steam.
-	sh := filepath.Join(d.dir, "bin", "steam.sh")
-	writeStub(t, sh, `sleep 2; echo client >>"$LOG"; "$CLIENT" 5; :`)
-	bootstrap := exec.CommandContext(t.Context(), "bash", sh) //nolint:gosec // the test's own stub
-	bootstrap.Env = append(os.Environ(), "LOG="+d.log)
-	if err := bootstrap.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = bootstrap.Process.Kill(); _ = bootstrap.Wait() })
-	time.Sleep(200 * time.Millisecond) // let it exec, so pgrep sees its name
-	// Only a cold launch clears the CEF debug flag; a hand-off starts nothing.
-	flag := writeCEFDebugFlag(t, d.home, ".local/share/Steam")
-	d.start("steam://open/games")()
-	// Handed over earlier, it could replace the starting Steam (XERK-5203).
-	if calls := d.calls(); len(calls) != 3 || calls[0] != "client" || calls[1] != "handoff" {
-		t.Errorf("calls %q: want the launch handed over once the client is up", calls)
-	}
-	if _, err := os.Lstat(flag); err != nil {
-		t.Errorf("a hand-off touched the CEF debug flag: %v", err)
+func TestWrappedSteamHandsOffWhileSteamStarts(t *testing.T) {
+	// Before any process is named steam, Valve's launcher runs as
+	// "bash /usr/bin/steam", then as "bash .../steam.sh".
+	for _, script := range []string{"bin/steam", "install/steam.sh"} {
+		t.Run(script, func(t *testing.T) {
+			d := newSteamDesktop(t)
+			path := filepath.Join(d.dir, script)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stub, err := os.ReadFile(filepath.Join(d.dir, "bin", "steam"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeStub(t, path, "sleep 5\nexit 0")                       // a second command, or bash execs sleep
+			bootstrap := exec.CommandContext(t.Context(), "bash", path) //nolint:gosec // the test's own stub
+			if err := bootstrap.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = bootstrap.Process.Kill(); _ = bootstrap.Wait() })
+			time.Sleep(200 * time.Millisecond) // let bash open the script
+			// A new file, so the running bash keeps reading the old one.
+			steam := filepath.Join(d.dir, "bin", "steam")
+			if err := os.WriteFile(steam+".new", stub, 0o755); err != nil { //nolint:gosec // an executable stub
+				t.Fatal(err)
+			}
+			if err := os.Rename(steam+".new", steam); err != nil {
+				t.Fatal(err)
+			}
+			// Only a cold launch clears the CEF debug flag; a hand-off starts nothing.
+			flag := writeCEFDebugFlag(t, d.home, ".local/share/Steam")
+			d.start("steam://open/games")()
+			if calls := d.calls(); strings.Join(calls, " ") != "handoff -no-cef-sandbox steam://open/games" {
+				t.Errorf("calls %q: want one launch handed to the starting client, with the wrapper's arguments", calls)
+			}
+			if _, err := os.Lstat(flag); err != nil {
+				t.Errorf("a hand-off touched the CEF debug flag: %v", err)
+			}
+		})
 	}
 }
 
