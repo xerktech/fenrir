@@ -202,6 +202,7 @@ RUN test -x /opt/xodus-nexus/AppRun && command -v gnome-keyring-daemon dbus-run-
   && command -v python3 curl sha256sum gosu timeout >/dev/null \
   && chmod 0755 /usr/share/xodus-nexus /usr/share/xodus-nexus/xgameruntime /usr/share/xodus-nexus/xgameruntime/patches \
   && command -v flock >/dev/null \
+  && test -f /usr/share/xodus-nexus/xgameruntime/games \
   && gosu nobody find /usr/share/xodus-nexus/xgameruntime -type f -exec cat {} + >/dev/null \
   && d='/etc/cont-init.d /opt/gow /usr/local/bin /usr/bin /opt/direwolf /opt/xodus-nexus /usr/share/xodus-nexus' \
   && find $d ! -type l -perm /022 -exec chmod go-w {} + && test -z "$(find $d ! -type l -perm /022)"

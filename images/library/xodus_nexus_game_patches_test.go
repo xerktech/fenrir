@@ -564,10 +564,19 @@ func TestXodusNexusGamePatchesMatchSessionImage(t *testing.T) {
 	}
 	for _, line := range []string{"COPY --chmod=755 root/usr/local/bin/xodus-nexus-game-patches /usr/local/bin/xodus-nexus-game-patches",
 		"COPY --chmod=644 root/usr/share/xodus-nexus/xgameruntime/ /usr/share/xodus-nexus/xgameruntime/",
-		"COPY --chmod=755 root/etc/cont-init.d/31-xodus-nexus-game-patches.sh /etc/cont-init.d/"} {
+		"COPY --chmod=755 root/etc/cont-init.d/31-xodus-nexus-game-patches.sh /etc/cont-init.d/",
+		"test -f /usr/share/xodus-nexus/xgameruntime/games ",
+		"gosu nobody find /usr/share/xodus-nexus/xgameruntime -type f -exec cat {} + >/dev/null "} {
 		if !strings.Contains(string(dockerfile), line) {
 			t.Errorf("the session image lacks %q", line)
 		}
+	}
+	dockerfile, err = os.ReadFile("Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if line := "find /usr/share/xodus-nexus/xgameruntime -type f -exec chmod 0644 {} + "; !strings.Contains(string(dockerfile), line) {
+		t.Errorf("the Library image lacks %q", line)
 	}
 }
 

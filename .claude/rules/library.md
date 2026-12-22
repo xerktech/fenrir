@@ -141,9 +141,10 @@ paths:
     patch series in `root/usr/share/xodus-nexus/xgameruntime/` for games upstream can't run yet.
     - `games` lists executables; `patches/*.patch` apply to domsvoboda/nexus-xgameruntime.
       Remove a game once upstream runs it; delete the patches with the last game.
-    - Both are empty now (XERK-5220): upstream runs 007 First Light. Keep the script and CI: the
-      script puts the builtin back in prefixes it patched, and the workflow passes with no patches.
-      `patches/.gitkeep` keeps the directory both Dockerfiles expect.
+    - Both are empty now (XERK-5220): upstream ships both 007 First Light fixes (its reporter
+      confirmed them in the game, nexus-launcher#666; not re-tested on direwolf). Keep the script
+      and CI: the script puts the builtin back in prefixes it patched, and the workflow passes
+      with no patches. `patches/.gitkeep` keeps the directory the session image's build expects.
     - CI (`nexus-xgameruntime.yml`, `hack/nexus-xgameruntime/build.sh`) builds the DLL for the newest
       two upstream runtimes at the xgameruntime/wine commits each `candidate.json` pins, and publishes
       release `nexus-xgameruntime-<runtime tag>-<patch id>` here. Exit 3: patches no longer apply.
