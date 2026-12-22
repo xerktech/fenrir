@@ -71,6 +71,26 @@ else echo "handoff $*" >>"$LOG"; fi`)
 	return d
 }
 
+// TestWrappedSteamUsesImageBwrap: without user namespaces Steam's containers
+// must run through the image's patched proot-bwrap, never the home's stale
+// copy, or the client can't load steamui.so (XERK-5083).
+func TestWrappedSteamUsesImageBwrap(t *testing.T) {
+	d := newSteamDesktop(t)
+	d.steamLife = "0"
+	t.Setenv("BWRAP", "")
+	homeCopy := filepath.Join(d.home, ".local", "bin", "proot-bwrap")
+	if err := os.MkdirAll(filepath.Dir(homeCopy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, homeCopy, "exit 0")
+	writeStub(t, filepath.Join(d.dir, "bin", "steam"), `echo "bwrap=$BWRAP" >>"$LOG"`)
+	d.start()()
+	d.waitHeroics(1)
+	if got := d.calls(); count(got, "bwrap=/proot-apps/proot-bwrap") != 1 {
+		t.Errorf("Steam started with %v, want BWRAP=/proot-apps/proot-bwrap", got)
+	}
+}
+
 // killUnder kills every process whose command line names a path under dir,
 // until none is left.
 func killUnder(t *testing.T, dir string) {

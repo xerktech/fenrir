@@ -212,6 +212,18 @@ paths:
     Steam's exit-42 restart (`steam.sh` re-execs itself) skips wrapped-steam (XERK-2119).
     `steam.sh` alone runs for seconds between clients, so the pattern needs both.
     Tests: `TestWrappedSteamGuard*` (a relaunch waits out the last guard's lock: `-w`, not `-n`).
+- Steam's client re-execs itself in a pressure-vessel container (since its December 2026 update).
+  Library pods have no user namespaces and talos04's `ptrace_scope=2` stops proot, so the base's
+  `proot-bwrap` runs it under fakechroot, with one `LD_LIBRARY_PATH` instead of the ld.so cache.
+  - Two libraries then resolve wrongly and Steam dies with "Failed to load steamui.so":
+    `libpulsecommon` (absolute RUNPATH) and Steam's own SDL3 (the runtime's older one wins).
+    `images/library/proot-bwrap.patch` fixes both (XERK-5083). The reason is only in the home's
+    `~/.steam/debian-installation/logs/console-linux.txt` (`dlmopen ... failed`), not the pod log.
+  - `BWRAP` names the image's `/proot-apps/proot-bwrap`: the base refreshes the home's copy only
+    when `/proot-apps/pversion` changes, so a patched one would never reach an existing home.
+    Tests: `TestWrappedSteamUsesImageBwrap`.
+  - Newer base images replace `proot-bwrap` with proot itself, so a bump fails the patch: start
+    Steam to its sign-in window on talos04 before dropping it.
 - `wrapped-heroic` turns Heroic's "Add games to Steam" off in its config.json: Steam always runs
   beside Heroic here and its CEF debugger stays off, so adding or removing a shortcut fails with
   a "Steam is running" error. Removal on uninstall is unconditional in Heroic, so that error

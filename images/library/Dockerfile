@@ -125,12 +125,25 @@ COPY --from=nexus /opt/xodus-nexus.png /usr/share/pixmaps/xodus-nexus.png
 COPY --from=battlenet /opt/proton-cachyos /opt/proton-cachyos
 COPY --from=battlenet /opt/battlenet /opt/battlenet
 COPY --from=eaapp /opt/eaapp /opt/eaapp
+COPY proot-bwrap.patch /tmp/proot-bwrap.patch
+
+# Pods have no user namespaces, so pressure-vessel containers run through this
+# bwrap stand-in. The image's patched, root-owned copy: the one in the home is
+# replaced only when the base's proot-apps version changes. The base's init and
+# wrapped-steam both keep a BWRAP that is already set.
+ENV BWRAP=/proot-apps/proot-bwrap
 
 RUN \
   # The COPY above makes everything 755; these are data, 644 as in the session image.
   chmod 0644 /usr/share/applications/*.desktop \
     /usr/share/xodus-nexus/xgameruntime/games /usr/share/xodus-nexus/xgameruntime/patches/*.patch && \
   command -v flock >/dev/null && \
+  echo "**** let steam's own container find its libraries ****" && \
+  # Since its December 2026 update the Steam client runs inside pressure-vessel
+  # and died with "Failed to load steamui.so" (XERK-5083). A base bump that
+  # changes the shim fails here: re-test Steam before dropping the patch.
+  (cd / && git apply --verbose /tmp/proot-bwrap.patch) && \
+  test -x "${BWRAP}" && "${BWRAP}" --version && \
   echo "**** install heroic ****" && \
   curl -fsSL -o /tmp/heroic.deb \
     "https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher/releases/download/${HEROIC_VERSION}/Heroic-${HEROIC_VERSION#v}-linux-amd64.deb" && \
