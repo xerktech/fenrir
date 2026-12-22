@@ -84,6 +84,8 @@ func main() {
 	libraryGamesPath := flag.String("library-games-path", "/games", "Where the Library mounts the game library")
 	libraryWoWAddons := flag.String("library-wow-addons", os.Getenv("LIBRARY_WOW_ADDONS"),
 		`JSON list of WoW addons the Library installs and keeps updated, e.g. [{"name":"ConsolePort","source":{"type":"github","repo":"seblindfors/ConsolePort","asset":"ConsolePort-*.zip"},"flavors":["retail"]}]. Addons dropped from it are uninstalled`)
+	libraryGPUClaimTemplate := flag.String("library-gpu-claim-template", "",
+		"ResourceClaimTemplate the Library pod takes a GPU from. The EA app keys its saved sign-in to the GPU it sees, so name one that picks the card the EA app's session Apps run on. Empty: no GPU")
 	libraryIdleTimeout := flag.Duration("library-idle-timeout", controllers.DefaultLibraryIdleTimeout,
 		"How long the Library may go without browser traffic (and with nothing downloading) before it is stopped")
 	libraryMaxRuntime := flag.Duration("library-max-runtime", controllers.DefaultLibraryMaxRuntime,
@@ -348,6 +350,7 @@ func main() {
 				HomePVC:          *libraryHomePVC,
 				GamesPVC:         *libraryGamesPVC,
 				GamesPath:        *libraryGamesPath,
+				GPUClaimTemplate: *libraryGPUClaimTemplate,
 				NodeSelector:     nodeSelector,
 				Tolerations:      tolerations,
 				IdleTimeout:      *libraryIdleTimeout,

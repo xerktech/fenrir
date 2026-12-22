@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	goruntime "runtime"
 	"slices"
 	"strings"
@@ -1183,5 +1184,45 @@ func TestLibraryWarnsOnceWithoutUserHeader(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "--library-user-header") {
 		t.Errorf("warning does not name the flag:\n%s", out)
+	}
+}
+
+// The EA app keys its saved sign-in to the GPU Wine reports, so the Library
+// takes the sessions' card from --library-gpu-claim-template (XERK-4878).
+func TestLibraryPodGPUClaim(t *testing.T) {
+	f := newLibraryFixture(t, nil)
+	pod := f.library.buildPod(f.library.LibraryFor(nil))
+	if len(pod.Spec.ResourceClaims) != 0 || len(pod.Spec.Containers[0].Resources.Claims) != 0 {
+		t.Fatalf("Library without a template has claims %+v / %+v", pod.Spec.ResourceClaims, pod.Spec.Containers[0].Resources.Claims)
+	}
+	for _, e := range pod.Spec.Containers[0].Env {
+		if e.Name == "GBM_BACKENDS_PATH" {
+			t.Errorf("Library without a GPU sets GBM_BACKENDS_PATH=%q", e.Value)
+		}
+	}
+
+	f.library.GPUClaimTemplate = "library-gpu"
+	pod = f.library.buildPod(f.library.LibraryFor(nil))
+	want := []corev1.PodResourceClaim{{Name: libraryGPUClaim, ResourceClaimTemplateName: new("library-gpu")}}
+	if !reflect.DeepEqual(pod.Spec.ResourceClaims, want) {
+		t.Errorf("Library pod claims %+v, want %+v", pod.Spec.ResourceClaims, want)
+	}
+	if got := pod.Spec.Containers[0].Resources.Claims; len(got) != 1 || got[0].Name != libraryGPUClaim {
+		t.Errorf("Library container claims %+v, want only %q", got, libraryGPUClaim)
+	}
+	gbm := ""
+	for _, e := range pod.Spec.Containers[0].Env {
+		if e.Name == "GBM_BACKENDS_PATH" {
+			gbm = e.Value
+		}
+	}
+	// Without CDI's /usr/lib/gbm first, Selkies drops to an X11 desktop.
+	if want := "/usr/lib/gbm:/usr/lib/x86_64-linux-gnu/gbm"; gbm != want {
+		t.Errorf("Library GBM_BACKENDS_PATH = %q, want %q (CDI's first, as the session Apps)", gbm, want)
+	}
+	// Each library's pod gets its own claim from the template, never a shared one.
+	own := f.library.buildPod(LibraryRef{Owner: "sam", HomePVC: "home-sam", GamesPVC: "games-sam"})
+	if len(own.Spec.ResourceClaims) != 1 || own.Spec.ResourceClaims[0].ResourceClaimName != nil {
+		t.Errorf("own Library claims %+v, want one from the template", own.Spec.ResourceClaims)
 	}
 }

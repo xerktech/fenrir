@@ -129,6 +129,12 @@ COPY --from=eaapp /opt/eaapp /opt/eaapp
 RUN \
   # The COPY above makes everything 755; these are data, 644 as in the session image.
   chmod 0644 /usr/share/applications/*.desktop && \
+  # NVIDIA's loader manifests for a Library with a GPU (--library-gpu-claim-template,
+  # XERK-4878): the DRA claim injects the driver's libraries but no file that makes
+  # Vulkan or glvnd find them (xerktech/ArgoCD games/direwolf/configmap-nvidia-icd.yaml
+  # has the same for sessions). Without a GPU they name libraries that aren't there,
+  # and the loaders skip them.
+  chmod 0644 /etc/vulkan/icd.d/nvidia_icd.json /usr/share/glvnd/egl_vendor.d/10_nvidia.json && \
   find /usr/share/xodus-nexus/xgameruntime -type f -exec chmod 0644 {} + && \
   command -v flock >/dev/null && \
   echo "**** install heroic ****" && \
