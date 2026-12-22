@@ -201,8 +201,9 @@ jobs:
   build_and_push_chart:
     runs-on: ubuntu-latest
     needs: [plan, tests, build_and_push_containers]
-    # Runs even if a matrix leg failed: the chart only needs the Go image
-    # digests, and a missing one fails its download step below. Never past
+    # Runs even if a matrix leg failed: the chart only needs the Go images' and
+    # the Library's digests, and a missing one fails its download step below,
+    # before the tag, so "re-run failed jobs" still ships the commit. Never past
     # failed tests.
     if: ${{ !cancelled() && needs.plan.outputs.release == 'true' && needs.tests.result == 'success' }}
     permissions:
@@ -264,9 +265,10 @@ jobs:
           name: image-digest-wolf-agent
           path: agent-artifact
 
-      # The library leg may fail without failing the chart (fail-fast: false).
+      # Never optional: a chart without it names the bare :main tag, which a node
+      # may have cached, and the commit, once tagged, can't be released again
+      # (v0.1.173, XERK-5203).
       - name: Download image digest artifact (library)
-        continue-on-error: true
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: image-digest-library
@@ -291,11 +293,8 @@ jobs:
             yq e -i ".controllers.moonlight_proxy.containers.proxy.image.tag = \\"${REF_NAME}@${PX_DIGEST}\\"" "$VALUES_FILE"
             yq e -i ".controllers.moonlight_proxy.containers.proxy.image.repository = \\"ghcr.io/${{ github.repository_owner }}/fenrir/moonlight-proxy\\"" "$VALUES_FILE"
 
-            LIBRARY_IMAGE="ghcr.io/${{ github.repository_owner }}/fenrir/library:${REF_NAME}"
-            if [ -s library-artifact/image-digest-library.txt ]; then
-              LIBRARY_IMAGE="${LIBRARY_IMAGE}@$(cat library-artifact/image-digest-library.txt)"
-            fi
-            yq e -i ".controllers.direwolf_operator.containers.operator.env.LIBRARY_IMAGE = \\"${LIBRARY_IMAGE}\\"" "$VALUES_FILE"
+            LB_DIGEST="$(cat library-artifact/image-digest-library.txt)"
+            yq e -i ".controllers.direwolf_operator.containers.operator.env.LIBRARY_IMAGE = \\"ghcr.io/${{ github.repository_owner }}/fenrir/library:${REF_NAME}@${LB_DIGEST}\\"" "$VALUES_FILE"
             
             echo "Updated $VALUES_FILE"
 
