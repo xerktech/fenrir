@@ -219,8 +219,8 @@ paths:
     `libpulsecommon` (absolute RUNPATH) and Steam's own SDL3 (the runtime's older one wins).
     `images/library/proot-bwrap.patch` fixes both (XERK-5083). The reason is only in the home's
     `~/.steam/debian-installation/logs/console-linux.txt` (`dlmopen ... failed`), not the pod log.
-  - `BWRAP` names the image's `/proot-apps/proot-bwrap`: the base refreshes the home's copy only
-    when `/proot-apps/pversion` changes, so a patched one would never reach an existing home.
+  - `BWRAP` names the image's root-owned `/proot-apps/proot-bwrap`, not the copy the base puts in
+    the home, which anything on the desktop can change.
     Tests: `TestWrappedSteamUsesImageBwrap`.
   - Newer base images replace `proot-bwrap` with proot itself, so a bump fails the patch: start
     Steam to its sign-in window on talos04 before dropping it.

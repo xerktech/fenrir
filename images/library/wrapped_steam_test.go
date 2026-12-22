@@ -72,8 +72,8 @@ else echo "handoff $*" >>"$LOG"; fi`)
 }
 
 // TestWrappedSteamUsesImageBwrap: without user namespaces Steam's containers
-// must run through the image's patched proot-bwrap, never the home's stale
-// copy, or the client can't load steamui.so (XERK-5083).
+// must run through the image's patched, root-owned proot-bwrap, not the
+// user-writable copy in the home (XERK-5083).
 func TestWrappedSteamUsesImageBwrap(t *testing.T) {
 	d := newSteamDesktop(t)
 	d.steamLife = "0"

@@ -128,8 +128,8 @@ COPY --from=eaapp /opt/eaapp /opt/eaapp
 COPY proot-bwrap.patch /tmp/proot-bwrap.patch
 
 # Pods have no user namespaces, so pressure-vessel containers run through this
-# bwrap stand-in. The image's patched, root-owned copy: the one in the home is
-# replaced only when the base's proot-apps version changes. The base's init and
+# bwrap stand-in. Run the image's root-owned copy, not the one the base puts in
+# the home, which anything on the desktop can change. The base's init and
 # wrapped-steam both keep a BWRAP that is already set.
 ENV BWRAP=/proot-apps/proot-bwrap
 
