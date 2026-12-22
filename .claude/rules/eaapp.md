@@ -68,7 +68,8 @@ EA account was available to the session. "Open" lists what still needs one.
   no setting changed (unlike Battle.net, which renders black).
 - i386 libs: labels rendered; the Library image now has the i386 set Battle.net needed.
 - Keyboard from Selkies into the sign-in page is untested (xdotool's XTEST clicks worked).
-- labwc maximizes the installer and client windows; both still drew correctly at 1024x768.
+- Maximized (as the Library's old labwc did), the installer and client windows still drew correctly
+  at 1024x768. Selkies' desktop leaves them at their own size.
 
 ## Starting, duplicates and launching
 

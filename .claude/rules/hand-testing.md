@@ -23,12 +23,14 @@ Pitfalls from driving a hand-made App and the Library by `kubectl exec` (XERK-22
   the Library image (`LIBRARY_IMAGE` on the operator) as a bare pod in a scratch namespace
   pinned to talos04 (toleration `nvidia.com/gpu`), emptyDir home: its desktop and autostarts
   come up as usual, and nothing touches the shared home. Delete the namespace when done.
+  - Set a memory limit (10Gi): the namespace's default 2Gi OOM-kills it once Battle.net or the EA app
+    starts. The real Library pod has none.
   - A new namespace is labelled `xerktech.com/session=true`, and pods are refused until its
     `session-cap` quota exists (seconds later): retry the create.
 
 ## Environments differ
 
-- Library pod (`direwolf-library`): Debian trixie, user `abc` (uid 1000), labwc on Wayland,
+- Library pod (`direwolf-library`): Debian trixie, user `abc` (uid 1000), Selkies' own Wayland desktop,
   `WAYLAND_DISPLAY=wayland-0`, Xwayland `DISPLAY=:0`, `XDG_RUNTIME_DIR=/config/.XDG`, home `/config`.
 - GOW App images (heroic): Ubuntu, user `retro` (uid 1000), sway, `WAYLAND_DISPLAY=wayland-1`,
   `DISPLAY=:0`, `XDG_RUNTIME_DIR=/tmp/.X11-unix`. A package list from one does not install on the other.

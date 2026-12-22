@@ -2,23 +2,77 @@
 
 # Replaces the base image's /usr/bin/wrapped-steam (XERK-1815). That one runs
 # Steam inside a full-screen terminal (`foot -e steam` on Wayland), which
-# covers the labwc desktop: minimising Steam leaves its log in the way, so the
+# covers the desktop: minimising Steam leaves its log in the way, so the
 # right-click menu, the only way to open Heroic, cannot be reached. Here Steam
 # runs without a terminal, its output goes to a log, and Heroic and Xodus
-# Nexus start beside it. This file is the hook because the labwc autostart, copied to the shared
-# home on first run and never refreshed, calls only /usr/bin/wrapped-steam.
+# Nexus start beside it. This file is the hook because the desktop's autostart,
+# copied to the shared home on first run and never refreshed, calls only
+# /usr/bin/wrapped-steam.
 
 LOG_DIR="${HOME}/.local/state/library"
 mkdir -p "${LOG_DIR}"
+# Tells library-autostart-check that the autostart ran.
+[ -d "${XDG_RUNTIME_DIR}" ] && : >"${XDG_RUNTIME_DIR}/library-autostart"
+
+# 64 and 32 bit input interposers and fake udev for gamepads
+STEAM_PRELOAD="/usr/lib/selkies_input_interposer.so:/usr/lib/libudev.so.1.0.0-fake:/usr/lib/selkies_input_interposer_32.so:/usr/lib/libudev.so.1.0.0-fake_32"
+# The base links it to its proot, which stands in for bubblewrap.
+PROOT_BWRAP="${HOME}/.local/bin/bwrap"
+STEAM_ARGS=()
+
+# Wayland check
+if [ "${PIXELFLUX_WAYLAND,,}" == "true" ]; then
+  STEAM_ARGS+=(--ozone-platform=wayland)
+fi
+
+bwrap_works() {
+  # By path: on the desktop's PATH, bwrap is that stand-in, which always works.
+  env -u LD_PRELOAD /usr/bin/bwrap \
+    --ro-bind / / \
+    --dev /dev \
+    --proc /proc \
+    --unshare-pid \
+    /bin/true >/dev/null 2>&1
+}
+
+if bwrap_works; then
+  echo "wrapped-steam: user namespaces are available, using bubblewrap"
+  unset BWRAP
+else
+  echo "wrapped-steam: user namespaces are not available, falling back to proot as bwrap"
+  export BWRAP="${BWRAP:-${PROOT_BWRAP}}"
+  if [ ! -x "${BWRAP}" ]; then
+    echo "wrapped-steam: ${BWRAP} is missing or not executable, Steam will not be able to launch games" >&2
+  fi
+  STEAM_ARGS+=(-no-cef-sandbox)
+fi
 
 # The taskbar's start menu and Steam's own shortcuts also land here (via the
 # /usr/local/bin/steam shim and steam.desktop). With Steam already up, hand
 # the request (a steam:// URL, say) to the running client and start nothing.
-# steam.sh too: Valve's launcher runs it (as the parent of the real client)
-# before any process is named steam, for seconds on a bootstrap update.
-STEAM_PROCS='steam|steam\.sh'
-if pgrep -x "${STEAM_PROCS}" >/dev/null; then
-  exec /usr/bin/steam "$@"
+# Valve's launcher counts too: it is `bash /usr/bin/steam`, then
+# `bash .../steam.sh` (the client's parent), for seconds on a bootstrap update.
+# Match command lines, not names: /usr/local/bin/steam, on its way to this
+# script, is a process named steam, and two such launches would hand off to
+# each other, leaving no guard, Heroic or Nexus.
+steam_running() {
+  pgrep -f '^([^ ]*/steam|([^ ]*sh )?[^ ]*/steam\.sh|[^ ]*sh /usr/bin/steam)( |$)' >/dev/null
+}
+start_steam() {
+  export LD_PRELOAD="${STEAM_PRELOAD}"
+  exec /usr/bin/steam "${STEAM_ARGS[@]}" "$@" 9>&-
+}
+# A running client gets the caller's arguments alone, through Valve's own
+# forwarder: it ignores a request such as -shutdown that comes with ours. With
+# no client taking requests yet the forwarder fails, and Valve's launcher may
+# replace the starting Steam (XERK-5203), so that launch gets ours too.
+hand_off() {
+  "${HOME}/.steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote" \
+    "$@" 2>/dev/null 9>&- && exit 0
+  start_steam "$@"
+}
+if steam_running; then
+  hand_off "$@"
 fi
 
 # Two cold launches at once (a double-click in the start menu) would both pass
@@ -28,8 +82,8 @@ fi
 # every later cold launch wait out the timeout. Never block a launch for good.
 exec 9>"/tmp/wrapped-steam-$(id -u).lock"
 flock -w 30 9 || echo "wrapped-steam: no launch lock (timed out or unavailable), starting anyway" >&2
-if pgrep -x "${STEAM_PROCS}" >/dev/null; then
-  exec /usr/bin/steam "$@" 9>&-
+if steam_running; then
+  hand_off "$@"
 fi
 
 # The home's ~/Desktop copy of steam.desktop predates this image and names
@@ -45,38 +99,6 @@ fi
 CEF_FLAGS=("${HOME}/.local/share/Steam/.cef-enable-remote-debugging"
   "${HOME}/.steam/steam/.cef-enable-remote-debugging")
 rm -f "${CEF_FLAGS[@]}"
-
-# 64 and 32 bit input interposers and fake udev for gamepads
-STEAM_PRELOAD="/usr/lib/selkies_input_interposer.so:/usr/lib/libudev.so.1.0.0-fake:/usr/lib/selkies_input_interposer_32.so:/usr/lib/libudev.so.1.0.0-fake_32"
-# The image's root-owned copy, not the user-writable one in the home.
-PROOT_BWRAP=/proot-apps/proot-bwrap
-STEAM_ARGS=()
-
-# Wayland check
-if [ "${PIXELFLUX_WAYLAND,,}" == "true" ]; then
-  STEAM_ARGS+=(--ozone-platform=wayland)
-fi
-
-bwrap_works() {
-  env -u LD_PRELOAD bwrap \
-    --ro-bind / / \
-    --dev /dev \
-    --proc /proc \
-    --unshare-pid \
-    /bin/true >/dev/null 2>&1
-}
-
-if bwrap_works; then
-  echo "wrapped-steam: user namespaces are available, using bubblewrap"
-  unset BWRAP
-else
-  echo "wrapped-steam: user namespaces are not available, falling back to proot-bwrap"
-  export BWRAP="${BWRAP:-${PROOT_BWRAP}}"
-  if [ ! -x "${BWRAP}" ]; then
-    echo "wrapped-steam: ${BWRAP} is missing or not executable, Steam will not be able to launch games" >&2
-  fi
-  STEAM_ARGS+=(-no-cef-sandbox)
-fi
 
 # setsid: Heroic must outlive this script's session (it otherwise dies with
 # its stdout); wrapped-heroic sets its own preloads.
@@ -96,10 +118,11 @@ fi
 # is made here, not by the detached guard, which may start after we exit.
 GUARD_LOCK="${LOG_DIR}/cef-flag-guard.lock"
 : >>"${GUARD_LOCK}"
-STEAM_PROCS="${STEAM_PROCS}" setsid -f flock -w 3 "${GUARD_LOCK}" bash -c \
-  'while :; do rm -f "$@"; sleep 1; pgrep -x "${STEAM_PROCS}" >/dev/null || exit 0; done' \
+export -f steam_running # for the guard alone
+setsid -f flock -w 3 "${GUARD_LOCK}" bash -c \
+  'while :; do rm -f "$@"; sleep 1; steam_running || exit 0; done' \
   cef-flag-guard "${CEF_FLAGS[@]}" >/dev/null 2>&1 </dev/null 9>&-
+export -nf steam_running
 
-export LD_PRELOAD="${STEAM_PRELOAD}"
 # In the foreground, as the base image ran it.
-exec /usr/bin/steam "${STEAM_ARGS[@]}" "$@" >"${LOG_DIR}/steam.log" 2>&1 </dev/null 9>&-
+start_steam "$@" >"${LOG_DIR}/steam.log" 2>&1 </dev/null

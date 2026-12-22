@@ -660,8 +660,8 @@ func TestLibraryEnsurePodStartsLibrary(t *testing.T) {
 		}
 	}
 	// The Steam home is the game sessions' too: same uid/gid as GoW's retro.
-	if env["SELKIES_DESKTOP"] != "true" {
-		t.Errorf("Library SELKIES_DESKTOP = %q, want true (the taskbar)", env["SELKIES_DESKTOP"])
+	if env["SELKIES_DESKTOP"] != "true|locked" {
+		t.Errorf("Library SELKIES_DESKTOP = %q, want true|locked (the taskbar, always)", env["SELKIES_DESKTOP"])
 	}
 	if env["BATTLENET_GAMES"] != "/games/battlenet" {
 		t.Errorf("Library BATTLENET_GAMES = %q, want the games volume's /games/battlenet", env["BATTLENET_GAMES"])

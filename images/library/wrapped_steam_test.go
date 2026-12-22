@@ -34,16 +34,45 @@ func newSteamDesktop(t *testing.T) *steamDesktop {
 	// starting after the test ends, and a guard's flock recreates its lock
 	// file mid-RemoveAll ("directory not empty", seen in CI under -race).
 	t.Cleanup(func() { killUnder(t, d.dir) })
+	t.Cleanup(func() {
+		if b, _ := os.ReadFile(d.log); strings.Contains(string(b), "bare") {
+			t.Errorf("calls %q: Steam started without the wrapper's arguments or preloads", b)
+		}
+	})
 	d.home = filepath.Join(d.dir, "home")
 	d.log = filepath.Join(d.dir, "log")
 	bin := filepath.Join(d.dir, "bin")
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// A cold start carries wrapped-steam's preloads; a hand-off to a running
-	// client does not, and returns at once as the real client's does.
-	writeStub(t, filepath.Join(bin, "steam"), `if [ -n "$LD_PRELOAD" ]; then echo cold >>"$LOG"; sleep "$STEAM_LIFE"
+	// Only a cold start writes steam.log. Any other launch reaches this only
+	// while no client takes requests, and may end up as the Steam that runs, so
+	// both need the arguments and preloads (XERK-5203).
+	writeStub(t, filepath.Join(bin, "steam"), `case "$LD_PRELOAD $*" in
+*_interposer_32.so:*" -no-cef-sandbox"*) ;; *) echo "bare $*" >>"$LOG" ;; esac
+if [ "$(readlink "/proc/$$/fd/1")" = "$HOME/.local/state/library/steam.log" ]; then echo cold >>"$LOG"; "$CLIENT" -c "sleep $STEAM_LIFE; :"
 else echo "handoff $*" >>"$LOG"; fi`)
+	// The client itself, whose command line starts with its own path. Bash, not
+	// sleep: uutils' coreutils (Ubuntu's, on CI) refuse to run under another name.
+	client := filepath.Join(d.dir, "client", "steam")
+	if err := os.Mkdir(filepath.Dir(client), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink(bash, client); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CLIENT", client)
+	// Valve's forwarder: fails unless a client takes the request.
+	remote := filepath.Join(d.home, ".steam", "root", "ubuntu12_32", "steam-runtime",
+		"amd64", "usr", "bin", "steam-runtime-steam-remote")
+	if err = os.MkdirAll(filepath.Dir(remote), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, remote, `pgrep -f "^$CLIENT " >/dev/null || exit 1; echo "handoff $*" >>"$LOG"`)
 	writeStub(t, filepath.Join(bin, "wrapped-heroic"), `echo heroic >>"$LOG"; sleep "$HEROIC_LIFE"`)
 	// Logs Steam's preloads or the launch lock if it inherited either.
 	writeStub(t, filepath.Join(bin, "xodus-nexus"), `echo nexus >>"$LOG"
@@ -57,12 +86,14 @@ else echo "handoff $*" >>"$LOG"; fi`)
 	}
 	patched := strings.NewReplacer(
 		"/usr/bin/steam ", filepath.Join(bin, "steam")+" ",
+		"/usr/bin/steam)", filepath.Join(bin, "steam")+")", // steam_running's pattern
 		"/usr/bin/wrapped-heroic ", filepath.Join(bin, "wrapped-heroic")+" ",
 		"/usr/bin/xodus-nexus ", filepath.Join(bin, "xodus-nexus")+" ",
+		"/usr/bin/bwrap ", filepath.Join(bin, "bwrap")+" ",
 	).Replace(string(src))
 	if strings.Contains(patched, "exec /usr/bin/steam") || strings.Contains(patched, "-f /usr/bin/wrapped-heroic") ||
-		strings.Contains(patched, "-f /usr/bin/xodus-nexus") {
-		t.Fatal("wrapped-steam runs Steam, Heroic or Nexus from a path this test does not stub")
+		strings.Contains(patched, "-f /usr/bin/xodus-nexus") || !strings.Contains(string(src), " /usr/bin/bwrap ") {
+		t.Fatal("wrapped-steam runs Steam, Heroic, Nexus or bubblewrap from a path this test does not stub")
 	}
 	d.wrap = filepath.Join(d.dir, "wrapped-steam")
 	if err := os.WriteFile(d.wrap, []byte(patched), 0o600); err != nil { //nolint:gosec // d.wrap is under t.TempDir
@@ -71,23 +102,18 @@ else echo "handoff $*" >>"$LOG"; fi`)
 	return d
 }
 
-// TestWrappedSteamUsesImageBwrap: without user namespaces Steam's containers
-// must run through the image's patched, root-owned proot-bwrap, not the
-// user-writable copy in the home (XERK-5083).
-func TestWrappedSteamUsesImageBwrap(t *testing.T) {
+// Without user namespaces Steam's containers run through the base's proot,
+// which it links into the home as bwrap.
+func TestWrappedSteamFallsBackToProotBwrap(t *testing.T) {
 	d := newSteamDesktop(t)
 	d.steamLife = "0"
 	t.Setenv("BWRAP", "")
-	homeCopy := filepath.Join(d.home, ".local", "bin", "proot-bwrap")
-	if err := os.MkdirAll(filepath.Dir(homeCopy), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeStub(t, homeCopy, "exit 0")
 	writeStub(t, filepath.Join(d.dir, "bin", "steam"), `echo "bwrap=$BWRAP" >>"$LOG"`)
 	d.start()()
 	d.waitHeroics(1)
-	if got := d.calls(); count(got, "bwrap=/proot-apps/proot-bwrap") != 1 {
-		t.Errorf("Steam started with %v, want BWRAP=/proot-apps/proot-bwrap", got)
+	want := "bwrap=" + filepath.Join(d.home, ".local", "bin", "bwrap")
+	if got := d.calls(); count(got, want) != 1 {
+		t.Errorf("Steam started with %v, want %s", got, want)
 	}
 }
 
@@ -114,7 +140,7 @@ func (d *steamDesktop) start(args ...string) func() {
 	d.t.Helper()
 	cmd := exec.CommandContext(d.t.Context(), "bash", append([]string{d.wrap}, args...)...) //nolint:gosec // the test's own script
 	cmd.Env = append(os.Environ(),
-		"HOME="+d.home, "LOG="+d.log, "STEAM_LIFE="+d.steamLife, "HEROIC_LIFE="+d.heroicLife,
+		"HOME="+d.home, "XDG_RUNTIME_DIR="+d.dir, "LOG="+d.log, "STEAM_LIFE="+d.steamLife, "HEROIC_LIFE="+d.heroicLife,
 		"PATH="+filepath.Join(d.dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if err := cmd.Start(); err != nil {
 		d.t.Fatal(err)
@@ -199,25 +225,83 @@ func TestWrappedSteamLockOutlivesNoLaunch(t *testing.T) {
 	}
 }
 
-func TestWrappedSteamHandsOffWhileSteamShStarts(t *testing.T) {
+func TestWrappedSteamForwardsOnlyTheRequestToARunningClient(t *testing.T) {
 	d := newSteamDesktop(t)
-	// Valve's launcher runs steam.sh before any process is named steam.
-	sh := filepath.Join(d.dir, "bin", "steam.sh")
-	writeStub(t, sh, `sleep 5`)
-	bootstrap := exec.CommandContext(t.Context(), sh)
-	if err := bootstrap.Start(); err != nil {
+	client := exec.CommandContext(t.Context(), os.Getenv("CLIENT"), "-c", "sleep 10; :") //nolint:gosec // the test's own stub
+	if err := client.Start(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = bootstrap.Process.Kill(); _ = bootstrap.Wait() })
-	time.Sleep(200 * time.Millisecond) // let it exec, so pgrep sees its name
-	// Only a cold launch clears the CEF debug flag; a hand-off starts nothing.
-	flag := writeCEFDebugFlag(t, d.home, ".local/share/Steam")
-	d.start("steam://open/games")()
-	if calls := d.calls(); count(calls, "cold") != 0 || count(calls, "handoff") != 1 {
-		t.Errorf("calls %q: want the launch handed to the starting client", calls)
+	t.Cleanup(func() { _ = client.Process.Kill(); _ = client.Wait() })
+	d.start("-shutdown")()
+	// A running client ignores -shutdown beside other arguments.
+	if calls := d.calls(); strings.Join(calls, " ") != "handoff -shutdown" {
+		t.Errorf("calls %q: want the request alone forwarded", calls)
 	}
-	if _, err := os.Lstat(flag); err != nil {
-		t.Errorf("a hand-off touched the CEF debug flag: %v", err)
+}
+
+// /usr/local/bin/steam, before it execs wrapped-steam, is a process named
+// steam: taken for the client, two such launches at once each handed off to the
+// other and neither did the cold start.
+func TestWrappedSteamColdStartsBesideTheShim(t *testing.T) {
+	d := newSteamDesktop(t)
+	d.steamLife = "0"
+	shim := filepath.Join(d.dir, "shim", "steam")
+	if err := os.Mkdir(filepath.Dir(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, shim, "sleep 10\nexit 0")
+	other := exec.CommandContext(t.Context(), shim)
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Process.Kill(); _ = other.Wait() })
+	time.Sleep(200 * time.Millisecond) // let it exec, so pgrep sees its name
+	d.start()()
+	if calls := d.calls(); count(calls, "cold") != 1 {
+		t.Errorf("calls %q: want a cold start", calls)
+	}
+	d.waitHeroics(1)
+}
+
+func TestWrappedSteamHandsOffWhileSteamStarts(t *testing.T) {
+	// Before any process is named steam, Valve's launcher runs as
+	// "bash /usr/bin/steam", then as "bash .../steam.sh".
+	for _, script := range []string{"bin/steam", "install/steam.sh"} {
+		t.Run(script, func(t *testing.T) {
+			d := newSteamDesktop(t)
+			path := filepath.Join(d.dir, script)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			stub, err := os.ReadFile(filepath.Join(d.dir, "bin", "steam"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeStub(t, path, "sleep 5\nexit 0") // a second command, or bash execs sleep
+			bootstrap := exec.CommandContext(t.Context(), "bash", path)
+			if err := bootstrap.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = bootstrap.Process.Kill(); _ = bootstrap.Wait() })
+			time.Sleep(200 * time.Millisecond) // let bash open the script
+			// A new file, so the running bash keeps reading the old one.
+			steam := filepath.Join(d.dir, "bin", "steam")
+			if err := os.WriteFile(steam+".new", stub, 0o755); err != nil { //nolint:gosec // an executable stub
+				t.Fatal(err)
+			}
+			if err := os.Rename(steam+".new", steam); err != nil {
+				t.Fatal(err)
+			}
+			// Only a cold launch clears the CEF debug flag; a hand-off starts nothing.
+			flag := writeCEFDebugFlag(t, d.home, ".local/share/Steam")
+			d.start("steam://open/games")()
+			if calls := d.calls(); strings.Join(calls, " ") != "handoff -no-cef-sandbox steam://open/games" {
+				t.Errorf("calls %q: want one launch handed to the starting client, with the wrapper's arguments", calls)
+			}
+			if _, err := os.Lstat(flag); err != nil {
+				t.Errorf("a hand-off touched the CEF debug flag: %v", err)
+			}
+		})
 	}
 }
 
@@ -315,6 +399,13 @@ func (d *steamDesktop) callsSoFar() []string {
 // Across an exit-42 restart only steam.sh runs, for seconds: the guard must
 // keep going while it does.
 func TestWrappedSteamGuardOutlastsSteamShRestartGap(t *testing.T) {
+	t.Run("named steam.sh", func(t *testing.T) { testGuardOutlastsSteamSh(t) })
+	// As current clients run it: the process is named bash.
+	t.Run("named bash", func(t *testing.T) { testGuardOutlastsSteamSh(t, "bash") })
+}
+
+func testGuardOutlastsSteamSh(t *testing.T, interpreter ...string) {
+	t.Helper()
 	d := newSteamDesktop(t)
 	d.steamLife, d.heroicLife = "1", "0"
 	wait := d.start()
@@ -325,8 +416,9 @@ func TestWrappedSteamGuardOutlastsSteamShRestartGap(t *testing.T) {
 	}
 	// Started after the cold launch, which would otherwise hand off to it.
 	sh := filepath.Join(d.dir, "bin", "steam.sh")
-	writeStub(t, sh, `sleep 6`)
-	restart := exec.CommandContext(t.Context(), sh)
+	writeStub(t, sh, "sleep 6\nexit 0") // a second command, or bash execs sleep
+	argv := append(interpreter, sh)
+	restart := exec.CommandContext(t.Context(), argv[0], argv[1:]...) //nolint:gosec // the test's own stub
 	if err := restart.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -397,5 +489,15 @@ func TestWrappedSteamKeepsRunningNexus(t *testing.T) {
 	time.Sleep(500 * time.Millisecond) // a setsid'd Nexus would have logged by now
 	if calls := d.calls(); count(calls, "nexus") != 0 {
 		t.Errorf("calls %q: want no second Nexus", calls)
+	}
+}
+
+// library-autostart-check runs the autostart again without this marker.
+func TestWrappedSteamMarksTheAutostartAsRun(t *testing.T) {
+	d := newSteamDesktop(t)
+	d.steamLife, d.heroicLife = "0", "0"
+	d.start()()
+	if _, err := os.Stat(filepath.Join(d.dir, "library-autostart")); err != nil {
+		t.Error(err)
 	}
 }

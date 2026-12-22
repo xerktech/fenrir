@@ -27,13 +27,11 @@ paths:
   - Each start with no client running forces `Client.HardwareAcceleration` off and, if unset,
     `Client.Install.DefaultInstallPath` to `Z:$BATTLENET_GAMES/`. Battle.net keeps that key; that
     its install dialog uses it is unverified, so check the folder there.
-  - The Library's labwc maximizes every window (`/defaults/labwc.xml`, rebuilt into rc.xml at each
-    start). The fixed-size "Battle.net Login" window then fights the resize and its page never
-    renders, so the image adds an UnMaximize rule for that title. Its class `steam_proton` is
-    every Proton window's: never unmaximize by class alone.
+  - Never let the desktop maximize the fixed-size "Battle.net Login" window: it fights the resize and
+    its page never renders. Selkies' desktop mode maximizes nothing (`library.md`).
   - `--prepare` also sets `HKCU\Software\Wine\Explorer` `ShowSystray=0`: with no XEmbed tray,
     `explorer.exe /desktop` puts Battle.net's tray icon in an untitled `steam_proton` window of its
-    own, which labwc maximized into a full-screen white window (seen live; `_NET_WM_PID` explorer).
+    own, an empty white one (seen live; `_NET_WM_PID` explorer).
     Explorer reads it at prefix start; the Battle.net tray icon is gone with it.
   - `PROTON_FSR4_UPGRADE=0`: this Proton otherwise downloads a 65 MB DLL, outside the image's
     pin, into the prefix on every run.
@@ -160,7 +158,7 @@ paths:
 ## Running it under Proton
 
 - umu-run fails in the Library: pressure-vessel's bwrap can't create a user namespace there
-  ("No permissions to create a new namespace"). Steam gets by via `~/.local/bin/proot-bwrap`.
+  ("No permissions to create a new namespace"). Steam gets by via `~/.local/bin/bwrap` (proot).
 - Heroic's `Proton-CachyOS-latest` (cachyos-11.0-20261005-slr) `proton run` works without a
   runtime, in the Library and in a heroic-image session. Set `STEAM_COMPAT_DATA_PATH` (spike
   prefix: `~/Games/Heroic/Prefixes/default/Battle.net`) and `STEAM_COMPAT_CLIENT_INSTALL_PATH`.
@@ -175,7 +173,7 @@ paths:
   - The Library image (Debian trixie) has none of these; the GoW heroic session image has them.
 - On a GPU-less Library pod the login page (CEF) renders black until `Client.HardwareAcceleration`
   is `"false"` in `%APPDATA%\Battle.net\Battle.net.config`.
-- Keyboard input from Selkies never reached the login window under labwc (XTEST did), even in
+- Keyboard input from Selkies never reached the login window (XTEST did), even in
   a Wine virtual desktop. `UseTakeFocus=N` (HKCU `Software\Wine\X11 Driver`) fixed it.
 - Proton's Xalia (`xalia.exe`) took ~27% CPU walking CEF's accessibility tree and made pages
   crawl on the CPU-rendered Library; `PROTON_USE_XALIA=0` turns it off.

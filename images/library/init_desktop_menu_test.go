@@ -9,56 +9,66 @@ import (
 
 const initDesktopMenu = "root/etc/s6-overlay/s6-rc.d/init-desktop-menu/run"
 
-// runInitDesktopMenu runs the script with a fake /defaults and returns the
-// home's labwc config dir.
-func runInitDesktopMenu(t *testing.T, seed func(conf string)) string {
+// oldLibraryRC is the rule the labwc-based Library images added to rc.xml.
+const oldLibraryRC = `<windowRule identifier="*"><action name="Maximize" /></windowRule>
+    <windowRule identifier="steam_proton" title="Battle.net Login"><action name="UnMaximize" /></windowRule>`
+
+// runInitDesktopMenu runs the script on a home whose labwc and openbox config
+// dirs hold files, and returns what is left in labwc's.
+func runInitDesktopMenu(t *testing.T, files map[string]string) map[string]string {
 	t.Helper()
 	if os.Getuid() == 0 {
 		t.Skip("as root the script re-execs via s6-setuidgid; run as a non-root user (CI is)")
 	}
-	defaults, home := t.TempDir(), t.TempDir()
-	for name, menu := range map[string]string{"menu_wayland.xml": "wayland menu with Battle.net", "menu.xml": "x11 menu"} {
-		if err := os.WriteFile(filepath.Join(defaults, name), []byte(menu), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	home := t.TempDir()
 	conf := filepath.Join(home, ".config", "labwc")
-	if seed != nil {
+	for name, data := range files {
 		if err := os.MkdirAll(conf, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		seed(conf)
+		if err := os.WriteFile(filepath.Join(conf, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cmd := exec.CommandContext(t.Context(), "bash", initDesktopMenu)
-	cmd.Env = append(os.Environ(), "HOME="+home, "DESKTOP_MENU_DEFAULTS="+defaults, "PIXELFLUX_WAYLAND=true")
+	cmd.Env = append(os.Environ(), "HOME="+home)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("init-desktop-menu must never fail (a failed oneshot hangs the pod): %v\n%s", err, out)
 	}
-	return conf
+	left := map[string]string{}
+	entries, err := os.ReadDir(conf)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		left[e.Name()] = readFile(t, filepath.Join(conf, e.Name()))
+	}
+	return left
 }
 
-// init-selkies-config restores menu.xml from menu.xml.bak at every start, so
-// both must be the image's menu, or new entries never show.
-func TestInitDesktopMenuRefreshesAStaleMenu(t *testing.T) {
-	conf := runInitDesktopMenu(t, func(conf string) {
-		for _, f := range []string{"menu.xml", "menu.xml.bak"} {
-			if err := os.WriteFile(filepath.Join(conf, f), []byte("menu from the first start"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
+// A home's menu.xml wins over the image's in /etc/xdg, and
+// init-selkies-config restores it from menu.xml.bak, so an older image's copy
+// of either would hide entries added since. Its rc.xml maximizes every window.
+func TestInitDesktopMenuDropsAnOlderImagesConfig(t *testing.T) {
+	left := runInitDesktopMenu(t, map[string]string{
+		"menu.xml": "menu from the first start", "menu.xml.bak": "menu from the first start",
+		"rc.xml": oldLibraryRC, "autostart": "/usr/bin/wrapped-steam",
 	})
-	for _, f := range []string{"menu.xml", "menu.xml.bak"} {
-		if b, err := os.ReadFile(filepath.Join(conf, f)); err != nil || string(b) != "wayland menu with Battle.net" {
-			t.Errorf("%s = %q (%v), want the image's wayland menu", f, b, err)
-		}
+	if len(left) != 1 || left["autostart"] == "" {
+		t.Errorf("home's labwc dir holds %v, want only autostart", left)
 	}
 }
 
-// On a first start init-selkies-config copies the menu and makes the backup.
-func TestInitDesktopMenuLeavesAFreshHomeAlone(t *testing.T) {
-	conf := runInitDesktopMenu(t, nil)
-	if _, err := os.Stat(conf); !os.IsNotExist(err) {
-		t.Errorf("created %s: %v", conf, err)
+func TestInitDesktopMenuKeepsAUsersWindowRules(t *testing.T) {
+	const rc = `<windowRule identifier="mpv"><action name="Maximize" /></windowRule>`
+	if left := runInitDesktopMenu(t, map[string]string{"rc.xml": rc}); left["rc.xml"] != rc {
+		t.Errorf("rc.xml = %q, want the user's kept", left["rc.xml"])
+	}
+}
+
+func TestInitDesktopMenuOnAFreshHome(t *testing.T) {
+	if left := runInitDesktopMenu(t, nil); len(left) != 0 {
+		t.Errorf("created %v", left)
 	}
 }
 

@@ -1,0 +1,29 @@
+#!/bin/bash
+# Starts the desktop's launchers if Selkies did not. Selkies 2.3.0 now and then
+# (about 1 start in 20, XERK-5203) loses the process it forks for the desktop's
+# autostart file before that runs anything, logging "everything it started
+# exited after 1ms": the desktop then comes up with no Steam, Heroic or Nexus.
+# The session script (/defaults/startwm*.sh) runs this once per session.
+#
+# wrapped-steam, all the autostart runs, leaves the marker in the runtime
+# directory, which Selkies empties at every session start. A false alarm on a
+# slow node is harmless: a second wrapped-steam waits for the first and hands
+# off to its Steam.
+marker="${XDG_RUNTIME_DIR}/library-autostart"
+for ((i = 0; i < ${AUTOSTART_CHECK_SECONDS:-5}; i++)); do
+  [ -e "${marker}" ] && exit 0
+  sleep 1
+done
+conf=openbox
+[ "${PIXELFLUX_WAYLAND,,}" == "true" ] && conf=labwc
+# To a log beside the launchers': Selkies discards this script's output.
+log="${HOME}/.local/state/library"
+mkdir -p "${log}" &&
+  echo "$(date -Is) Selkies did not run the desktop's autostart; running it" >>"${log}/autostart-check.log"
+# With the environment Selkies gives what it starts (DISPLAY, the gamepad
+# preloads and sockets, PATH), which this script's lacks: its desktop shell's.
+shell="$(pgrep -o -u "$(id -u)" -x selkies-desktop)"
+if [ -n "${shell}" ]; then
+  while IFS= read -r -d '' var; do export "${var?}"; done <"/proc/${shell}/environ"
+fi
+exec sh "${HOME}/.config/${conf}/autostart"

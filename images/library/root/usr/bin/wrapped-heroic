@@ -12,8 +12,9 @@ if [ "${PIXELFLUX_WAYLAND,,}" == "true" ]; then
 fi
 
 # Electron's sandbox needs unprivileged user namespaces, which a default
-# container seccomp profile denies.
-if ! env -u LD_PRELOAD bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid /bin/true >/dev/null 2>&1; then
+# container seccomp profile denies. By path: on the desktop's PATH, bwrap is
+# the base's proot stand-in, which works without them.
+if ! env -u LD_PRELOAD /usr/bin/bwrap --ro-bind / / --dev /dev --proc /proc --unshare-pid /bin/true >/dev/null 2>&1; then
   echo "wrapped-heroic: user namespaces are not available, running without the Chromium sandbox"
   HEROIC_ARGS+=(--no-sandbox)
 fi
