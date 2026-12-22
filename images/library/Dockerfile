@@ -128,8 +128,8 @@ COPY --from=eaapp /opt/eaapp /opt/eaapp
 
 RUN \
   # The COPY above makes everything 755; these are data, 644 as in the session image.
-  chmod 0644 /usr/share/applications/*.desktop \
-    /usr/share/xodus-nexus/xgameruntime/games /usr/share/xodus-nexus/xgameruntime/patches/*.patch && \
+  chmod 0644 /usr/share/applications/*.desktop && \
+  find /usr/share/xodus-nexus/xgameruntime -type f -exec chmod 0644 {} + && \
   command -v flock >/dev/null && \
   echo "**** install heroic ****" && \
   curl -fsSL -o /tmp/heroic.deb \
