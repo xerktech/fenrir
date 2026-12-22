@@ -206,7 +206,8 @@ paths:
     the taskbar off; the home remembers that, and windows then open maximized.
   - Selkies 2.3.0 loses the autostart about 1 start in 20 (log: "everything it started exited after
     1ms"; its child dies before exec): no launchers. `library-autostart-check`, run by
-    `/defaults/startwm*.sh`, then runs it, unless wrapped-steam's marker shows it ran. Keep the
+    `/defaults/startwm*.sh`, then runs it, unless wrapped-steam's marker shows it ran, and logs
+    that in `~/.local/state/library/autostart-check.log`. Keep the
     `# selkies-session` line there: without it the base turns its window manager off.
     Check a base bump by restarting `svc-selkies` ~50 times before dropping it.
     Tests: `images/library/autostart_check_test.go`.
@@ -226,8 +227,16 @@ paths:
     127.0.0.1:8080 (XERK-2094). Tests: `TestWrappedSteamColdLaunchDeletesCEFDebugFlag`.
   - A cold launch also starts a guard that keeps deleting it while `steam` or `steam.sh` runs:
     Steam's exit-42 restart (`steam.sh` re-execs itself) skips wrapped-steam (XERK-2119).
-    `steam.sh` alone runs for seconds between clients, so the pattern needs both.
+    `steam.sh` alone runs for seconds between clients, and as `bash .../steam.sh` its process is
+    named bash, so `steam_running` matches names and command lines.
     Tests: `TestWrappedSteamGuard*` (a relaunch waits out the last guard's lock: `-w`, not `-n`).
+- Steam's client re-execs itself in a pressure-vessel container (since its December 2026 update).
+  Library pods have no user namespaces, so `BWRAP` names the base's proot, linked into the home as
+  `~/.local/bin/bwrap`. Bases before ls54 needed a patched `proot-bwrap` (XERK-5083).
+  - A failure ("Failed to load steamui.so") is explained only in the home's
+    `~/.steam/debian-installation/logs/console-linux.txt`, not the pod log.
+  - On a base bump, start Steam to its sign-in window on talos04.
+    Tests: `TestWrappedSteamFallsBackToProotBwrap`.
 - `wrapped-heroic` turns Heroic's "Add games to Steam" off in its config.json: Steam always runs
   beside Heroic here and its CEF debugger stays off, so adding or removing a shortcut fails with
   a "Steam is running" error. Removal on uninstall is unconditional in Heroic, so that error
@@ -290,7 +299,7 @@ paths:
 - Selkies demands basic auth (`PASSWORD` from Secret `direwolf-library-auth[-<user>]`); only the
   operator's proxy adds it. k8x's flannel does not enforce the chart's NetworkPolicy, so this
   password is the pod's real protection: Selkies listens on every interface. Only `/api/status`
-  (streaming modes) answers without it.
+  (streaming modes) and `/api/health` answer without it.
 - The page is trusted only from `--library-trusted-proxies` (the Ingress behind Authentik).
 - Every page request must also carry `X-Direwolf-Proxy-Secret` (`--library-proxy-secret-file`,
   >= 32 bytes, required with `--library-port`). On k8x the proxy is Authentik's outpost, a pod, so

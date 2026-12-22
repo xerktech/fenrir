@@ -72,6 +72,21 @@ else echo "handoff $*" >>"$LOG"; fi`)
 	return d
 }
 
+// Without user namespaces Steam's containers run through the base's proot,
+// which it links into the home as bwrap.
+func TestWrappedSteamFallsBackToProotBwrap(t *testing.T) {
+	d := newSteamDesktop(t)
+	d.steamLife = "0"
+	t.Setenv("BWRAP", "")
+	writeStub(t, filepath.Join(d.dir, "bin", "steam"), `echo "bwrap=$BWRAP" >>"$LOG"`)
+	d.start()()
+	d.waitHeroics(1)
+	want := "bwrap=" + filepath.Join(d.home, ".local", "bin", "bwrap")
+	if got := d.calls(); count(got, want) != 1 {
+		t.Errorf("Steam started with %v, want %s", got, want)
+	}
+}
+
 // killUnder kills every process whose command line names a path under dir,
 // until none is left.
 func killUnder(t *testing.T, dir string) {
@@ -296,6 +311,13 @@ func (d *steamDesktop) callsSoFar() []string {
 // Across an exit-42 restart only steam.sh runs, for seconds: the guard must
 // keep going while it does.
 func TestWrappedSteamGuardOutlastsSteamShRestartGap(t *testing.T) {
+	t.Run("named steam.sh", func(t *testing.T) { testGuardOutlastsSteamSh(t) })
+	// As current clients run it: the process is named bash.
+	t.Run("named bash", func(t *testing.T) { testGuardOutlastsSteamSh(t, "bash") })
+}
+
+func testGuardOutlastsSteamSh(t *testing.T, interpreter ...string) {
+	t.Helper()
 	d := newSteamDesktop(t)
 	d.steamLife, d.heroicLife = "1", "0"
 	wait := d.start()
@@ -306,8 +328,9 @@ func TestWrappedSteamGuardOutlastsSteamShRestartGap(t *testing.T) {
 	}
 	// Started after the cold launch, which would otherwise hand off to it.
 	sh := filepath.Join(d.dir, "bin", "steam.sh")
-	writeStub(t, sh, `sleep 6`)
-	restart := exec.CommandContext(t.Context(), sh)
+	writeStub(t, sh, "sleep 6\nexit 0") // a second command, or bash execs sleep
+	argv := append(interpreter, sh)
+	restart := exec.CommandContext(t.Context(), argv[0], argv[1:]...) //nolint:gosec // the test's own stub
 	if err := restart.Start(); err != nil {
 		t.Fatal(err)
 	}

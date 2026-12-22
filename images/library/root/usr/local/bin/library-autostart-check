@@ -16,7 +16,10 @@ for ((i = 0; i < ${AUTOSTART_CHECK_SECONDS:-5}; i++)); do
 done
 conf=openbox
 [ "${PIXELFLUX_WAYLAND,,}" == "true" ] && conf=labwc
-echo "library-autostart-check: Selkies did not run the desktop's autostart; running it"
+# To a log beside the launchers': Selkies discards this script's output.
+log="${HOME}/.local/state/library"
+mkdir -p "${log}" &&
+  echo "$(date -Is) Selkies did not run the desktop's autostart; running it" >>"${log}/autostart-check.log"
 # With the environment Selkies gives what it starts (DISPLAY, the gamepad
 # preloads and sockets, PATH), which this script's lacks: its desktop shell's.
 shell="$(pgrep -o -u "$(id -u)" -x selkies-desktop)"
