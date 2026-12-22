@@ -16,6 +16,9 @@ const xodusNexusGamePatches = "root/usr/local/bin/xodus-nexus-game-patches"
 
 const patchesShare = "root/usr/share/xodus-nexus/xgameruntime"
 
+// testPatch is the one patch in a patchHost's series.
+const testPatch = "0001-test.patch"
+
 const patchRuntimeTag = "runtime-11.0-20261028-ge5afe21e"
 
 // fakeDLL is a PE-looking module; builtin ones carry Wine's marker at 0x40,
@@ -51,17 +54,12 @@ func newPatchHost(t *testing.T, exes ...string) *patchHost {
 			t.Fatal(err)
 		}
 	}
-	// The real patch series and game list, so the test uses the image's id.
-	for _, f := range []string{"games", "patches/0002-xuser-catch-all-endpoint.patch"} {
-		b, err := os.ReadFile(filepath.Join(patchesShare, f))
-		if err != nil {
-			t.Fatal(err)
-		}
-		h.write(filepath.Join(h.share, f), b)
+	// A made-up series: the image's own may be empty.
+	h.write(filepath.Join(h.share, "patches", testPatch), []byte("a patch\n"))
+	if len(exes) == 0 {
+		exes = []string{"007FirstLight.exe"}
 	}
-	if len(exes) > 0 {
-		h.write(filepath.Join(h.share, "games"), []byte("# listed\n"+strings.Join(exes, "\n")+"\n"))
-	}
+	h.write(filepath.Join(h.share, "games"), []byte("# listed\n"+strings.Join(exes, "\n")+"\n"))
 	// cp fails while FAIL_CP is set, else is the real one.
 	writeStub(t, filepath.Join(dir, "bin", "cp"), `[ -n "$FAIL_CP" ] && exit 1; exec /bin/cp "$@"`)
 	writeStub(t, filepath.Join(dir, "bin", "curl"), `for a; do [ "$prev" = -o ] && out=$a; prev=$a; url=$a; done
@@ -351,10 +349,8 @@ func TestXodusNexusGamePatchesRestoresDelistedGames(t *testing.T) {
 			if test == "game delisted" {
 				h.write(filepath.Join(h.share, "games"), []byte("# none\n"))
 			} else {
-				for _, p := range []string{"0002-xuser-catch-all-endpoint.patch"} {
-					if err := os.Remove(filepath.Join(h.share, "patches", p)); err != nil {
-						t.Fatal(err)
-					}
+				if err := os.Remove(filepath.Join(h.share, "patches", testPatch)); err != nil {
+					t.Fatal(err)
 				}
 			}
 			calls := h.run()
@@ -365,6 +361,44 @@ func TestXodusNexusGamePatchesRestoresDelistedGames(t *testing.T) {
 				t.Errorf("record still lists %q", b)
 			}
 		})
+	}
+}
+
+// The image's own list and series are used together or not at all: a listed
+// game without patches never gets a DLL, and patches without a game are built
+// by CI for nothing. With both empty, a prefix an older image patched goes back
+// to upstream's builtin.
+func TestXodusNexusGamePatchesShippedSeries(t *testing.T) {
+	list, err := os.ReadFile(filepath.Join(patchesShare, "games"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed := 0
+	for line := range strings.SplitSeq(string(list), "\n") {
+		if name, _, _ := strings.Cut(line, "#"); strings.TrimSpace(name) != "" {
+			listed++
+		}
+	}
+	patches, _ := filepath.Glob(filepath.Join(patchesShare, "patches", "*.patch"))
+	if (listed == 0) != (len(patches) == 0) {
+		t.Fatalf("%d listed games but %d patches", listed, len(patches))
+	}
+	if listed > 0 {
+		return
+	}
+	h := newPatchHost(t)
+	h.games(map[string]string{"g007": "007FirstLight.exe"})
+	h.publish(fakeDLL(false, "patched"), "")
+	h.run()
+	if bytes.Equal(h.system32("g007"), h.builtin) {
+		t.Fatal("not patched to start with")
+	}
+	share, err := filepath.Abs(patchesShare)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls := h.run("XODUS_NEXUS_PATCH_SHARE=" + share); !bytes.Equal(h.system32("g007"), h.builtin) {
+		t.Errorf("want upstream's builtin back:\n%s", calls)
 	}
 }
 
@@ -487,24 +521,42 @@ func TestXodusNexusGamePatchesKeepsTheRecordUntilRestored(t *testing.T) {
 // Sessions re-run the Library's step before the game starts (XERK-2654), so
 // the session image ships the same script, game list and patch series.
 func TestXodusNexusGamePatchesMatchSessionImage(t *testing.T) {
-	for _, f := range []string{"root/usr/local/bin/xodus-nexus-game-patches", patchesShare + "/games",
-		patchesShare + "/patches/0002-xuser-catch-all-endpoint.patch"} {
-		library, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
+	files := func(root string) map[string]string {
+		got := map[string]string{}
+		for _, pattern := range []string{xodusNexusGamePatches, patchesShare + "/*", patchesShare + "/patches/*"} {
+			paths, err := filepath.Glob(filepath.Join(root, pattern))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range paths {
+				if fi, err := os.Stat(p); err != nil || fi.IsDir() {
+					continue
+				}
+				b, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rel, _ := filepath.Rel(root, p)
+				got[rel] = string(b)
+			}
 		}
-		session, err := os.ReadFile("../gow-nvidia32/" + f)
-		if err != nil {
-			t.Fatal(err)
+		return got
+	}
+	library, session := files("."), files("../gow-nvidia32")
+	for _, f := range []string{xodusNexusGamePatches, patchesShare + "/games"} {
+		if library[f] == "" {
+			t.Errorf("images/library lacks %s", f)
 		}
-		if !bytes.Equal(library, session) {
+	}
+	for f, body := range library {
+		if other, ok := session[f]; !ok || other != body {
 			t.Errorf("images/library and images/gow-nvidia32 ship different %s", f)
 		}
 	}
-	lib, _ := filepath.Glob(filepath.Join(patchesShare, "patches", "*"))
-	ses, _ := filepath.Glob(filepath.Join("..", "gow-nvidia32", patchesShare, "patches", "*"))
-	if len(lib) != len(ses) {
-		t.Errorf("patch series differ: library %d files, session %d", len(lib), len(ses))
+	for f := range session {
+		if _, ok := library[f]; !ok {
+			t.Errorf("only images/gow-nvidia32 ships %s", f)
+		}
 	}
 	dockerfile, err := os.ReadFile("../gow-nvidia32/Dockerfile")
 	if err != nil {

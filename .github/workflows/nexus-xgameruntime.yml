@@ -12,6 +12,7 @@ name: Nexus XGameRuntime patch builds
 # series rarely fits the runtime it replaced, which is skipped instead. Pull
 # requests also compile upstream's tests with the patches and run the tests the
 # patches add (build.sh --tests); main and scheduled runs build only the DLL.
+# With no patches in the series, a run plans nothing and passes.
 # Release tags never start with v, so the chart's version tags
 # (hack/release/next-chart-version.sh) are untouched.
 on:
@@ -53,7 +54,14 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          pid="$(hack/nexus-xgameruntime/patch-id.sh images/library/root/usr/share/xodus-nexus/xgameruntime/patches)"
+          patches=images/library/root/usr/share/xodus-nexus/xgameruntime/patches
+          # No patches (upstream runs every game): nothing to build or publish.
+          if ! compgen -G "$patches/*.patch" >/dev/null; then
+            echo "no patches in $patches; nothing to build"
+            echo 'tags=[]' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pid="$(hack/nexus-xgameruntime/patch-id.sh "$patches")"
           # The newest two published x86_64 runtimes: the Library installs the
           # newest, and a pod may still run the one it replaced.
           # Captured first: a failed gh api inside < <(...) would escape set -e

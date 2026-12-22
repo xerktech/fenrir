@@ -3,7 +3,6 @@
 # xodus-nexus-game-patches. One per line. Remove a game once upstream's runtime
 # runs it, and drop the patches when this list is empty.
 #
-# 007 First Light: the catch-all endpoint fix (0002) lets it go online
-# (XERK-2461, XERK-2499). Its crash after sign-in is fixed upstream since
-# nexus-xgameruntime 68935f5 (XERK-2836), which replaced our 0001.
-007FirstLight.exe
+# None now: upstream ships both 007 First Light fixes, the crash after sign-in
+# (nexus-xgameruntime 68935f5, XERK-2836) and the catch-all endpoint
+# (cc606e2 and 4443d11, XERK-5220).
