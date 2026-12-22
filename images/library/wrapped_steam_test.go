@@ -66,7 +66,8 @@ else echo "handoff $*" >>"$LOG"; fi`)
 	}
 	t.Setenv("CLIENT", client)
 	// Valve's forwarder: fails unless a client takes the request.
-	remote := filepath.Join(d.home, ".steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote")
+	remote := filepath.Join(d.home, ".steam", "root", "ubuntu12_32", "steam-runtime",
+		"amd64", "usr", "bin", "steam-runtime-steam-remote")
 	if err = os.MkdirAll(filepath.Dir(remote), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -275,8 +276,8 @@ func TestWrappedSteamHandsOffWhileSteamStarts(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			writeStub(t, path, "sleep 5\nexit 0")                       // a second command, or bash execs sleep
-			bootstrap := exec.CommandContext(t.Context(), "bash", path) //nolint:gosec // the test's own stub
+			writeStub(t, path, "sleep 5\nexit 0") // a second command, or bash execs sleep
+			bootstrap := exec.CommandContext(t.Context(), "bash", path)
 			if err := bootstrap.Start(); err != nil {
 				t.Fatal(err)
 			}
