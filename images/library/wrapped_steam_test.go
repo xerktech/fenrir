@@ -50,18 +50,19 @@ func newSteamDesktop(t *testing.T) *steamDesktop {
 	// both need the arguments and preloads (XERK-5203).
 	writeStub(t, filepath.Join(bin, "steam"), `case "$LD_PRELOAD $*" in
 *_interposer_32.so:*" -no-cef-sandbox"*) ;; *) echo "bare $*" >>"$LOG" ;; esac
-if [ "$(readlink "/proc/$$/fd/1")" = "$HOME/.local/state/library/steam.log" ]; then echo cold >>"$LOG"; "$CLIENT" "$STEAM_LIFE"; :
+if [ "$(readlink "/proc/$$/fd/1")" = "$HOME/.local/state/library/steam.log" ]; then echo cold >>"$LOG"; "$CLIENT" -c "sleep $STEAM_LIFE; :"
 else echo "handoff $*" >>"$LOG"; fi`)
-	// The client itself, whose command line starts with its own path.
+	// The client itself, whose command line starts with its own path. Bash, not
+	// sleep: uutils' coreutils (Ubuntu's, on CI) refuse to run under another name.
 	client := filepath.Join(d.dir, "client", "steam")
 	if err := os.Mkdir(filepath.Dir(client), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	sleep, err := exec.LookPath("sleep")
+	bash, err := exec.LookPath("bash")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Symlink(sleep, client); err != nil {
+	if err = os.Symlink(bash, client); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("CLIENT", client)
@@ -226,7 +227,7 @@ func TestWrappedSteamLockOutlivesNoLaunch(t *testing.T) {
 
 func TestWrappedSteamForwardsOnlyTheRequestToARunningClient(t *testing.T) {
 	d := newSteamDesktop(t)
-	client := exec.CommandContext(t.Context(), os.Getenv("CLIENT"), "10") //nolint:gosec // the test's own stub
+	client := exec.CommandContext(t.Context(), os.Getenv("CLIENT"), "-c", "sleep 10; :") //nolint:gosec // the test's own stub
 	if err := client.Start(); err != nil {
 		t.Fatal(err)
 	}
