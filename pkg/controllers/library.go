@@ -60,6 +60,11 @@ const (
 	libraryUID = "1000"
 	// libraryHTTPPort is Selkies' plain-HTTP port in linuxserver images.
 	libraryHTTPPort = 3000
+	// libraryGPUClaim is the pod's claim from --library-gpu-claim-template.
+	libraryGPUClaim = "gpu"
+	// libraryGBMBackendsPath is what the session Apps set: CDI's /usr/lib/gbm
+	// first, then the image's own.
+	libraryGBMBackendsPath = "/usr/lib/gbm:/usr/lib/x86_64-linux-gnu/gbm"
 	// libraryHome is HOME for the image's abc user, so the Steam home PVC
 	// holds ~/.local/share/Steam and Heroic's ~/.config/heroic.
 	libraryHome = "/config"
@@ -225,6 +230,13 @@ type LibraryControllerOptions struct {
 	// library volume.
 	NodeSelector map[string]string
 	Tolerations  []corev1.Toleration
+
+	// GPUClaimTemplate, if set, names the ResourceClaimTemplate the Library
+	// pod takes its GPU from (XERK-4878). The EA app keys its saved sign-in to
+	// the GPU Wine reports: without one the Library's Wine reports none, so a
+	// session on a GPU can't read the sign-in made here. The template must
+	// pick the card the EA app's sessions run on.
+	GPUClaimTemplate string
 
 	IdleTimeout time.Duration
 	MaxRuntime  time.Duration
@@ -1163,6 +1175,9 @@ func (c *LibraryController) buildPod(lib LibraryRef) *corev1.Pod {
 	if lib.Owner != "" {
 		pod.Labels[v1alpha1types.LibraryOwnerLabel] = lib.Owner
 	}
+	if c.GPUClaimTemplate != "" {
+		addLibraryGPU(&pod.Spec, c.GPUClaimTemplate)
+	}
 	// What the image's wow-addons-update keeps installed in WoW there. Left
 	// unset when the operator's list is unreadable: the Library then leaves
 	// installed addons alone.
@@ -1182,6 +1197,21 @@ func (c *LibraryController) buildPod(lib LibraryRef) *corev1.Pod {
 		}
 	}
 	return pod
+}
+
+// addLibraryGPU gives the Library container a GPU from template, a claim
+// generated per pod and deleted with it.
+func addLibraryGPU(spec *corev1.PodSpec, template string) {
+	spec.ResourceClaims = append(spec.ResourceClaims, corev1.PodResourceClaim{
+		Name:                      libraryGPUClaim,
+		ResourceClaimTemplateName: new(template),
+	})
+	container := &spec.Containers[0]
+	container.Resources.Claims = append(container.Resources.Claims, corev1.ResourceClaim{Name: libraryGPUClaim})
+	// Without NVIDIA's GBM backend (CDI puts it in /usr/lib/gbm) Selkies' Wayland
+	// compositor can't allocate buffers on the card and falls back to an X11
+	// desktop (Xvfb), a different stack from the one the Library is built on.
+	container.Env = append(container.Env, corev1.EnvVar{Name: "GBM_BACKENDS_PATH", Value: libraryGBMBackendsPath})
 }
 
 // AuthPassword returns owner's Library's basic-auth password (see

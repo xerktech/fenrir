@@ -172,8 +172,21 @@ EA account was available to the session. "Open" lists what still needs one.
   sign-in; replacing both broke it. Hostname, MAC, pod IP and filesystem don't count.
 - So both images pin one id, the Library base's own (`ARG MACHINE_ID`, both files):
   `TestEAappMachineIDMatchesLibrary`. Changing it signs everyone out once.
-- GPU: not ruled out. The scratch pods' Wine saw no NVIDIA adapter; telemetry `machineId`
-  (`hardware_profile`) differs between Library and session, and EA's GPU name does too.
+- The key also takes the first video controller's PnP id (WMI `Win32_VideoController`,
+  `PCI\VEN_10DE&DEV_2BB1&SUBSYS_00000000&REV_00` on the RTX PRO 6000), seen live: with only
+  the machine id pinned, a session on the GPU still got `DataDecryptError`.
+  - Wine builds it from the Vulkan GPU behind the display. A GPU-less Library reports
+    `VEN_0000&DEV_0000` ("Wine Adapter"); a DXVK `customVendorId` doesn't reach WMI, and
+    Proton's `WINE_HIDE_*_GPU` only renames a real card. There is no faking it.
+  - So the Library takes a share of the same card (`--library-gpu-claim-template`, `library.md`)
+    and EA sessions are pinned to it: xerktech/ArgoCD DeviceClass `rtx-pro-6000.nvidia.com`
+    (owner exception to its no-card-selector rule). On another card they lose the sign-in.
+  - The 3090s report another device id, so a pin to "any NVIDIA" is not enough.
+  - EA's telemetry `machineId` (`boot.hardware.all`, `params.system`) moves with the key: compare
+    its hash between runs to test a change without signing in. Never print it.
+- Maxima (open-source EA client, `maxima-lib/src/core/auth/hardware.rs`) lists the inputs:
+  board vendor and serial (Wine: the machine id), BIOS vendor and serial, C: volume serial,
+  that PnP id, CPU vendor and flags. Pin none of the others away from the Library's.
 - Test a change on a copy of the prefix taken while the Library is signed in, never after a
   failed session (its store is already rewritten). Cut DNS so no copy uses the token.
 

@@ -197,6 +197,14 @@ paths:
     `/defaults/menu*.xml`, so ship both.
   - The menus' icon is a `.png` copy of `.DirIcon` in `/usr/share/pixmaps`, outside the dir the
     updater replaces.
+- `--library-gpu-claim-template` gives the Library pod a GPU from that ResourceClaimTemplate
+  (a claim per pod, gone with it), for the EA app's GPU-keyed sign-in (`eaapp.md`, XERK-4878).
+  - It also sets `GBM_BACKENDS_PATH` (CDI's `/usr/lib/gbm` first): without it Selkies' Wayland
+    compositor can't allocate on the card ("Failed to allocate GBM buffer") and starts an X11
+    desktop (Xvfb) instead, a different stack from the one everything here is built on.
+  - The image ships NVIDIA's Vulkan/EGL manifests (`root/etc/vulkan`, `root/usr/share/glvnd`):
+    the claim injects no loader file. Bump `api_version` with ArgoCD's `nvidia-icd` ConfigMap.
+  - The template must pick the card the EA Apps' DeviceClass does. Tests: `TestLibraryPodGPUClaim`.
 - Battle.net (`/usr/bin/battlenet`, `init-battlenet`) is in `.claude/rules/battlenet.md`.
 - The EA app (`/usr/bin/eaapp`, `init-eaapp`) is in `.claude/rules/eaapp.md`.
 - The desktop is one process, `selkies` (base ls54+, XERK-5203): web server with basic auth, Wayland
