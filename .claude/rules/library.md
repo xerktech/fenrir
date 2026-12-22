@@ -220,8 +220,10 @@ paths:
   execs Steam: two cold launches at once would otherwise both start Steam and Heroic.
   - No child may inherit the lock fd (`9>&-`): Heroic outlives the script, and every later cold
     launch would wait out the timeout. Tests: `images/library/wrapped_steam_test.go`.
-  - Hand-offs carry the cold start's arguments and preloads: one sent before the client takes
-    requests can replace the starting Steam. Tests: `TestWrappedSteamHandsOffWhileSteamStarts`.
+  - A running client gets a request bare, through Valve's `steam-runtime-steam-remote`: it ignores
+    `-shutdown` sent beside our arguments. If no client takes it yet, `/usr/bin/steam` can replace
+    the starting Steam, so that launch carries the cold start's arguments and preloads.
+    Tests: `TestWrappedSteamForwardsOnlyTheRequest*`, `TestWrappedSteamHandsOffWhileSteamStarts`.
   - Those tests `pgrep` host-wide: a Steam stub from another test binary on the host (another
     worktree's run) makes launches hand off and fails them. Never run two trees' tests at once.
   - A cold launch deletes `.cef-enable-remote-debugging` (Heroic writes it into the shared
@@ -230,7 +232,8 @@ paths:
   - A cold launch also starts a guard that keeps deleting it while `steam` or `steam.sh` runs:
     Steam's exit-42 restart (`steam.sh` re-execs itself) skips wrapped-steam (XERK-2119).
     `steam.sh` alone runs for seconds between clients, and it and `/usr/bin/steam` before it
-    are processes named bash, so `steam_running` matches names and command lines.
+    are processes named bash. `steam_running` matches command lines, never names: the
+    `/usr/local/bin/steam` shim is a process named steam (`TestWrappedSteamColdStartsBesideTheShim`).
     Tests: `TestWrappedSteamGuard*` (a relaunch waits out the last guard's lock: `-w`, not `-n`).
 - Steam's client re-execs itself in a pressure-vessel container (since its December 2026 update).
   Library pods have no user namespaces, so `BWRAP` names the base's proot, linked into the home as

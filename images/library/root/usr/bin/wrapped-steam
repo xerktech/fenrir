@@ -50,22 +50,29 @@ fi
 # The taskbar's start menu and Steam's own shortcuts also land here (via the
 # /usr/local/bin/steam shim and steam.desktop). With Steam already up, hand
 # the request (a steam:// URL, say) to the running client and start nothing.
-# steam.sh too: Valve's launcher runs it (as the parent of the real client)
-# before any process is named steam, for seconds on a bootstrap update. Current
-# clients run it as `bash .../steam.sh`, and the launcher itself is first
-# `bash /usr/bin/steam`: processes named bash.
+# Valve's launcher counts too: it is `bash /usr/bin/steam`, then
+# `bash .../steam.sh` (the client's parent), for seconds on a bootstrap update.
+# Match command lines, not names: /usr/local/bin/steam, on its way to this
+# script, is a process named steam, and two such launches would hand off to
+# each other, leaving no guard, Heroic or Nexus.
 steam_running() {
-  pgrep -x 'steam|steam\.sh' >/dev/null ||
-    pgrep -f '^[^ ]*sh ([^ ]*/steam\.sh|/usr/bin/steam)( |$)' >/dev/null
+  pgrep -f '^([^ ]*/steam|([^ ]*sh )?[^ ]*/steam\.sh|[^ ]*sh /usr/bin/steam)( |$)' >/dev/null
 }
-# A launch handed over before the client takes requests can replace the starting
-# Steam (XERK-5203), so every launch gets the same arguments and preloads.
 start_steam() {
   export LD_PRELOAD="${STEAM_PRELOAD}"
   exec /usr/bin/steam "${STEAM_ARGS[@]}" "$@" 9>&-
 }
-if steam_running; then
+# A running client gets the caller's arguments alone, through Valve's own
+# forwarder: it ignores a request such as -shutdown that comes with ours. With
+# no client taking requests yet the forwarder fails, and Valve's launcher may
+# replace the starting Steam (XERK-5203), so that launch gets ours too.
+hand_off() {
+  "${HOME}/.steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote" \
+    "$@" 2>/dev/null 9>&- && exit 0
   start_steam "$@"
+}
+if steam_running; then
+  hand_off "$@"
 fi
 
 # Two cold launches at once (a double-click in the start menu) would both pass
@@ -76,7 +83,7 @@ fi
 exec 9>"/tmp/wrapped-steam-$(id -u).lock"
 flock -w 30 9 || echo "wrapped-steam: no launch lock (timed out or unavailable), starting anyway" >&2
 if steam_running; then
-  start_steam "$@"
+  hand_off "$@"
 fi
 
 # The home's ~/Desktop copy of steam.desktop predates this image and names

@@ -45,9 +45,9 @@ func newSteamDesktop(t *testing.T) *steamDesktop {
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Only a cold start writes steam.log; a hand-off to a running client
-	// returns at once as the real one does. Either may end up as the Steam that
-	// runs, so both need the arguments and preloads (XERK-5203).
+	// Only a cold start writes steam.log. Any other launch reaches this only
+	// while no client takes requests, and may end up as the Steam that runs, so
+	// both need the arguments and preloads (XERK-5203).
 	writeStub(t, filepath.Join(bin, "steam"), `case "$LD_PRELOAD $*" in
 *_interposer_32.so:*" -no-cef-sandbox"*) ;; *) echo "bare $*" >>"$LOG" ;; esac
 if [ "$(readlink "/proc/$$/fd/1")" = "$HOME/.local/state/library/steam.log" ]; then echo cold >>"$LOG"; "$CLIENT" "$STEAM_LIFE"; :
@@ -65,6 +65,12 @@ else echo "handoff $*" >>"$LOG"; fi`)
 		t.Fatal(err)
 	}
 	t.Setenv("CLIENT", client)
+	// Valve's forwarder: fails unless a client takes the request.
+	remote := filepath.Join(d.home, ".steam/root/ubuntu12_32/steam-runtime/amd64/usr/bin/steam-runtime-steam-remote")
+	if err = os.MkdirAll(filepath.Dir(remote), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, remote, `pgrep -f "^$CLIENT " >/dev/null || exit 1; echo "handoff $*" >>"$LOG"`)
 	writeStub(t, filepath.Join(bin, "wrapped-heroic"), `echo heroic >>"$LOG"; sleep "$HEROIC_LIFE"`)
 	// Logs Steam's preloads or the launch lock if it inherited either.
 	writeStub(t, filepath.Join(bin, "xodus-nexus"), `echo nexus >>"$LOG"
@@ -215,6 +221,44 @@ func TestWrappedSteamLockOutlivesNoLaunch(t *testing.T) {
 	if calls := d.calls(); count(calls, "cold") != 2 {
 		t.Errorf("calls %q: want two cold starts", calls)
 	}
+}
+
+func TestWrappedSteamForwardsOnlyTheRequestToARunningClient(t *testing.T) {
+	d := newSteamDesktop(t)
+	client := exec.CommandContext(t.Context(), os.Getenv("CLIENT"), "10") //nolint:gosec // the test's own stub
+	if err := client.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Process.Kill(); _ = client.Wait() })
+	d.start("-shutdown")()
+	// A running client ignores -shutdown beside other arguments.
+	if calls := d.calls(); strings.Join(calls, " ") != "handoff -shutdown" {
+		t.Errorf("calls %q: want the request alone forwarded", calls)
+	}
+}
+
+// /usr/local/bin/steam, before it execs wrapped-steam, is a process named
+// steam: taken for the client, two such launches at once each handed off to the
+// other and neither did the cold start.
+func TestWrappedSteamColdStartsBesideTheShim(t *testing.T) {
+	d := newSteamDesktop(t)
+	d.steamLife = "0"
+	shim := filepath.Join(d.dir, "shim", "steam")
+	if err := os.Mkdir(filepath.Dir(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeStub(t, shim, "sleep 10\nexit 0")
+	other := exec.CommandContext(t.Context(), shim)
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Process.Kill(); _ = other.Wait() })
+	time.Sleep(200 * time.Millisecond) // let it exec, so pgrep sees its name
+	d.start()()
+	if calls := d.calls(); count(calls, "cold") != 1 {
+		t.Errorf("calls %q: want a cold start", calls)
+	}
+	d.waitHeroics(1)
 }
 
 func TestWrappedSteamHandsOffWhileSteamStarts(t *testing.T) {
