@@ -303,7 +303,7 @@ func (s *LibraryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The VR page has its own host, so its own origin (XERK-2750): the
 	// Library host proxies the desktop, whose code can serve pages there
-	// (nginx proxies paths to ports abc can bind) that would drive it. Its
+	// (it can replace the server on that port) that would drive it. Its
 	// proxy sends its own secret, so the host is never taken from a header.
 	if s.hasHeadsetsSecret(r) {
 		switch r.URL.Path {

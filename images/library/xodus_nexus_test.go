@@ -52,6 +52,12 @@ case "$*" in *--unlock*) echo "GNOME_KEYRING_CONTROL=/run/keyring" ;; esac`)
 	if patched == string(src) {
 		t.Fatal("xodus-nexus no longer runs /opt/xodus-nexus/AppRun")
 	}
+	// By path, never PATH's: on the desktop that is a proot stand-in which
+	// works without user namespaces, so the Chromium sandbox would stay on.
+	if !strings.Contains(patched, "/usr/bin/bwrap --ro-bind") {
+		t.Fatal("the user-namespace probe no longer runs /usr/bin/bwrap")
+	}
+	patched = strings.ReplaceAll(patched, "/usr/bin/bwrap", filepath.Join(dir, "bwrap"))
 	script := filepath.Join(dir, "xodus-nexus")
 	if err = os.WriteFile(script, []byte(patched), 0o600); err != nil { //nolint:gosec // script is under t.TempDir
 		t.Fatal(err)

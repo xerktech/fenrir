@@ -39,7 +39,7 @@ const (
 	LibraryPodName = v1alpha1types.LibraryPodName
 
 	libraryContainer = "library"
-	// libraryAuthSecret holds the password Selkies' nginx demands (basic
+	// libraryAuthSecret holds the password Selkies demands (basic
 	// auth, user libraryAuthUser) on the pod's ports. The operator's proxy
 	// adds it; nothing else knows it, so reaching the pod IP directly gets
 	// nowhere even where NetworkPolicy isn't enforced. One per library
@@ -774,9 +774,8 @@ func (c *LibraryController) downloadProgressing(uid types.UID, files string, rx,
 // one directory down, e.g. <games>/SteamLibrary); "files <dir> <checksum>"
 // over each such dir's file names, sizes and mtimes; and "rx <bytes>" and
 // "tx <bytes>" per network interface but lo. The pod has its own network
-// namespace, so those are its bytes alone; lo carries the whole
-// nginx↔Selkies stream, so it must stay excluded or every open tab would
-// count as download progress.
+// namespace, so those are its bytes alone; lo carries the desktop's own local
+// traffic, so it must stay excluded or that would count as download progress.
 //
 // An EA app game folder (<games>/eaapp/<game>) still downloading holds
 // `<file>_DiP_Staged` files until its install completes (seen live,
@@ -1129,10 +1128,11 @@ func (c *LibraryController) buildPod(lib LibraryRef) *corev1.Pod {
 					{Name: "CUSTOM_USER", Value: libraryAuthUser},
 					// The image's own desktop shell (selkies-desktop): a
 					// taskbar listing every window with minimize, maximize
-					// and close, launchers and a wallpaper. Bare labwc has
-					// none, so a window covering the screen had no way out
-					// (XERK-1878).
-					{Name: "SELKIES_DESKTOP", Value: "true"},
+					// and close, launchers and a wallpaper. Without it a
+					// window covering the screen has no way out
+					// (XERK-1878). Locked: the right-click menu otherwise
+					// offers to turn it off, which the home remembers.
+					{Name: "SELKIES_DESKTOP", Value: "true|locked"},
 					// Where the image's Battle.net installs games: on the games
 					// volume, which steam-backup-saves does not copy.
 					{Name: "BATTLENET_GAMES", Value: path.Join(c.GamesPath, "battlenet")},

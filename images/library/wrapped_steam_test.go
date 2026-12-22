@@ -59,10 +59,11 @@ else echo "handoff $*" >>"$LOG"; fi`)
 		"/usr/bin/steam ", filepath.Join(bin, "steam")+" ",
 		"/usr/bin/wrapped-heroic ", filepath.Join(bin, "wrapped-heroic")+" ",
 		"/usr/bin/xodus-nexus ", filepath.Join(bin, "xodus-nexus")+" ",
+		"/usr/bin/bwrap ", filepath.Join(bin, "bwrap")+" ",
 	).Replace(string(src))
 	if strings.Contains(patched, "exec /usr/bin/steam") || strings.Contains(patched, "-f /usr/bin/wrapped-heroic") ||
-		strings.Contains(patched, "-f /usr/bin/xodus-nexus") {
-		t.Fatal("wrapped-steam runs Steam, Heroic or Nexus from a path this test does not stub")
+		strings.Contains(patched, "-f /usr/bin/xodus-nexus") || !strings.Contains(string(src), " /usr/bin/bwrap ") {
+		t.Fatal("wrapped-steam runs Steam, Heroic, Nexus or bubblewrap from a path this test does not stub")
 	}
 	d.wrap = filepath.Join(d.dir, "wrapped-steam")
 	if err := os.WriteFile(d.wrap, []byte(patched), 0o600); err != nil { //nolint:gosec // d.wrap is under t.TempDir
@@ -94,7 +95,7 @@ func (d *steamDesktop) start(args ...string) func() {
 	d.t.Helper()
 	cmd := exec.CommandContext(d.t.Context(), "bash", append([]string{d.wrap}, args...)...) //nolint:gosec // the test's own script
 	cmd.Env = append(os.Environ(),
-		"HOME="+d.home, "LOG="+d.log, "STEAM_LIFE="+d.steamLife, "HEROIC_LIFE="+d.heroicLife,
+		"HOME="+d.home, "XDG_RUNTIME_DIR="+d.dir, "LOG="+d.log, "STEAM_LIFE="+d.steamLife, "HEROIC_LIFE="+d.heroicLife,
 		"PATH="+filepath.Join(d.dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
 	if err := cmd.Start(); err != nil {
 		d.t.Fatal(err)
@@ -377,5 +378,15 @@ func TestWrappedSteamKeepsRunningNexus(t *testing.T) {
 	time.Sleep(500 * time.Millisecond) // a setsid'd Nexus would have logged by now
 	if calls := d.calls(); count(calls, "nexus") != 0 {
 		t.Errorf("calls %q: want no second Nexus", calls)
+	}
+}
+
+// library-autostart-check runs the autostart again without this marker.
+func TestWrappedSteamMarksTheAutostartAsRun(t *testing.T) {
+	d := newSteamDesktop(t)
+	d.steamLife, d.heroicLife = "0", "0"
+	d.start()()
+	if _, err := os.Stat(filepath.Join(d.dir, "library-autostart")); err != nil {
+		t.Error(err)
 	}
 }

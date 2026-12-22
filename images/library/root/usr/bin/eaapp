@@ -92,10 +92,10 @@ os.replace(path + ".tmp", path)
 ' "${machine_ini}" "${install_dir}"
 }
 
-# Keyboard input from Selkies never reaches Wine's windows under labwc unless
-# Wine leaves focus to the window manager. With no XEmbed tray on the desktop,
-# Wine's explorer.exe shows tray icons in a window of its own, which labwc
-# maximizes into a full-screen white window; ShowSystray 0 stops that.
+# Keyboard input from Selkies never reaches Wine's windows unless Wine leaves
+# focus to the window manager. With no XEmbed tray on the desktop, Wine's
+# explorer.exe shows tray icons in a window of its own, an empty white window on
+# the desktop; ShowSystray 0 stops that.
 # Both are battlenet's (battlenet.md); the EA app has a tray icon too.
 #
 # --no-wait (a desktop start) never runs `wineserver -w`: it waits for every

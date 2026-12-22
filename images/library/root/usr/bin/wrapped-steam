@@ -2,14 +2,17 @@
 
 # Replaces the base image's /usr/bin/wrapped-steam (XERK-1815). That one runs
 # Steam inside a full-screen terminal (`foot -e steam` on Wayland), which
-# covers the labwc desktop: minimising Steam leaves its log in the way, so the
+# covers the desktop: minimising Steam leaves its log in the way, so the
 # right-click menu, the only way to open Heroic, cannot be reached. Here Steam
 # runs without a terminal, its output goes to a log, and Heroic and Xodus
-# Nexus start beside it. This file is the hook because the labwc autostart, copied to the shared
-# home on first run and never refreshed, calls only /usr/bin/wrapped-steam.
+# Nexus start beside it. This file is the hook because the desktop's autostart,
+# copied to the shared home on first run and never refreshed, calls only
+# /usr/bin/wrapped-steam.
 
 LOG_DIR="${HOME}/.local/state/library"
 mkdir -p "${LOG_DIR}"
+# Tells library-autostart-check that the autostart ran.
+[ -d "${XDG_RUNTIME_DIR}" ] && : >"${XDG_RUNTIME_DIR}/library-autostart"
 
 # The taskbar's start menu and Steam's own shortcuts also land here (via the
 # /usr/local/bin/steam shim and steam.desktop). With Steam already up, hand
@@ -48,7 +51,8 @@ rm -f "${CEF_FLAGS[@]}"
 
 # 64 and 32 bit input interposers and fake udev for gamepads
 STEAM_PRELOAD="/usr/lib/selkies_input_interposer.so:/usr/lib/libudev.so.1.0.0-fake:/usr/lib/selkies_input_interposer_32.so:/usr/lib/libudev.so.1.0.0-fake_32"
-PROOT_BWRAP="${HOME}/.local/bin/proot-bwrap"
+# The base links it to its proot, which stands in for bubblewrap.
+PROOT_BWRAP="${HOME}/.local/bin/bwrap"
 STEAM_ARGS=()
 
 # Wayland check
@@ -57,7 +61,8 @@ if [ "${PIXELFLUX_WAYLAND,,}" == "true" ]; then
 fi
 
 bwrap_works() {
-  env -u LD_PRELOAD bwrap \
+  # By path: on the desktop's PATH, bwrap is that stand-in, which always works.
+  env -u LD_PRELOAD /usr/bin/bwrap \
     --ro-bind / / \
     --dev /dev \
     --proc /proc \
@@ -69,7 +74,7 @@ if bwrap_works; then
   echo "wrapped-steam: user namespaces are available, using bubblewrap"
   unset BWRAP
 else
-  echo "wrapped-steam: user namespaces are not available, falling back to proot-bwrap"
+  echo "wrapped-steam: user namespaces are not available, falling back to proot as bwrap"
   export BWRAP="${BWRAP:-${PROOT_BWRAP}}"
   if [ ! -x "${BWRAP}" ]; then
     echo "wrapped-steam: ${BWRAP} is missing or not executable, Steam will not be able to launch games" >&2

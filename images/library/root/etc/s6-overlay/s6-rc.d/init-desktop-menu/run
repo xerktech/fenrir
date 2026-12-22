@@ -1,13 +1,17 @@
 #!/usr/bin/with-contenv bash
 # shellcheck shell=bash
 
-# Keeps the desktop's right-click menu the image's. linuxserver's
-# init-selkies-config copies the default menu into the home only when there
-# is none, and on every later start restores its own backup of that first
-# copy, so entries the image added since (Xodus Nexus, Battle.net) never
-# reached an existing home (XERK-2363). Runs before it (its dependencies.d
-# names this), so its terminal handling still applies to the fresh copy.
-# The menu is the image's: an edit to it in the home is replaced.
+# Keeps the desktop's right-click menu and window rules the image's. Selkies'
+# window manager reads the image's menu from /etc/xdg, and a menu.xml or
+# rc.xml in the home over it. Homes from older Library images hold both:
+# - menu.xml and menu.xml.bak, copies of that image's menu: entries added since
+#   (Xodus Nexus, Battle.net) would never show (XERK-2363).
+# - rc.xml, rewritten by that image at every start: its catch-all rule
+#   maximizes every window, which hides the desktop and breaks Battle.net's
+#   login window (XERK-2361). Known by that image's own Battle.net rule; any
+#   other rc.xml is the user's and stays.
+# Runs before init-selkies-config (its dependencies.d names this), which would
+# restore menu.xml from the backup. An edit to the menu in the home is dropped.
 #
 # Never exits non-zero: a failed oneshot stops s6 starting the desktop and
 # leaves the pod Running but never Ready, which would hold the Steam lock.
@@ -18,17 +22,12 @@ if [[ "$(id -u)" == 0 ]]; then
   exec s6-setuidgid abc "$0"
 fi
 
-defaults="${DESKTOP_MENU_DEFAULTS:-/defaults}"
-if [[ "${PIXELFLUX_WAYLAND,,}" == "true" ]]; then
-  conf="${HOME}/.config/labwc" menu="${defaults}/menu_wayland.xml"
-else
-  conf="${HOME}/.config/openbox" menu="${defaults}/menu.xml"
-fi
-
-# A first start: init-selkies-config copies the default itself.
-[[ -f "${conf}/menu.xml" ]] || exit 0
-for f in menu.xml menu.xml.bak; do
-  cp "${menu}" "${conf}/${f}.tmp" && mv -f "${conf}/${f}.tmp" "${conf}/${f}" ||
-    echo "init-desktop-menu: cannot refresh ${conf}/${f}; keeping it" >&2
+for conf in "${HOME}/.config/labwc" "${HOME}/.config/openbox"; do
+  rm -f "${conf}/menu.xml" "${conf}/menu.xml.bak" ||
+    echo "init-desktop-menu: cannot remove ${conf}/menu.xml; its menu stays" >&2
 done
+rc="${HOME}/.config/labwc/rc.xml"
+if [[ -f "${rc}" ]] && grep -qsF '<windowRule identifier="steam_proton" title="Battle.net Login">' "${rc}"; then
+  rm -f "${rc}" || echo "init-desktop-menu: cannot remove ${rc}; windows open maximized" >&2
+fi
 exit 0

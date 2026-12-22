@@ -33,8 +33,7 @@ RUN set -eu; \
   mv /tmp/squashfs-root /opt/xodus-nexus; \
   # xodus-nexus-update compares releases against this.
   echo "${NEXUS_VERSION#v}" >/opt/xodus-nexus/.direwolf-version; \
-  # The menus' icon. labwc loads an absolute icon path only if it ends in
-  # .png/.svg/.xpm, so .DirIcon itself shows none; kept outside
+  # The menus' icon, with the extension icon loaders expect; kept outside
   # /opt/xodus-nexus, which xodus-nexus-update replaces wholesale.
   cp -L /opt/xodus-nexus/.DirIcon /opt/xodus-nexus.png; \
   test "$(od -An -tx1 -N8 /opt/xodus-nexus.png | tr -d ' \n')" = 89504e470d0a1a0a
@@ -100,14 +99,15 @@ RUN set -eu; \
     { echo "EAappInstaller.exe has no 256px PNG icon" >&2; exit 1; }; \
   chmod 0644 /opt/eaapp/eaapp.png
 
-FROM lscr.io/linuxserver/steam:latest@sha256:d1c9f2c6d522169f6dcede9b17076c0e31ddbc5f9c4a102562cecddfe2d4ecdb
+FROM lscr.io/linuxserver/steam:latest@sha256:53970840183ec8f5af0eab4d34f0d9b4d665bcbeda23139f8f32354cc3bf8d71
 
 # The EA app encrypts its stored sign-in with a key from the machine UUID Wine
 # reports, which is /var/lib/dbus/machine-id: the desktop user isn't root, so
 # the DMI UUID (0400 root) is unreadable. Game sessions run the same prefix in
 # another image, so both pin this one value (XERK-4878): any other id discards
 # the sign-in. /etc/machine-id gets it too, to keep the two files equal. It is
-# the id this base image shipped with, so sign-ins made before the pin stay valid.
+# the id an earlier base image shipped with, so sign-ins made before the pin stay
+# valid.
 ARG MACHINE_ID=aecf9440c05b4991a57592134fc12561
 RUN mkdir -p /var/lib/dbus && printf '%s\n' "${MACHINE_ID}" | tee /etc/machine-id > /var/lib/dbus/machine-id
 
@@ -158,14 +158,7 @@ RUN \
     libfreetype6:i386 libfontconfig1:i386 libldap2:i386 libkrb5-3:i386 libgssapi-krb5-2:i386 \
     libsqlite3-0:i386 libgpg-error0:i386 libpulse0:i386 libdbus-1-3:i386 libxrandr2:i386 \
     libxcomposite1:i386 libxcursor1:i386 libcups2t64:i386 && \
-  echo "**** keep battle.net's login window its own size ****" && \
-  # The desktop's rc.xml is rebuilt from /defaults/labwc.xml at every start,
-  # and its catch-all rule maximizes every window. Battle.net's fixed-size
-  # login window then fights the resize forever and its page never renders
-  # (XERK-2361 QA). Its class, steam_proton, is every Proton window's.
-  sed -i 's|<windowRule identifier="\*"><action name="Maximize" /></windowRule>|&\n    <windowRule identifier="steam_proton" title="Battle.net Login"><action name="UnMaximize" /></windowRule>|' /defaults/labwc.xml && \
-  grep -qF '<windowRule identifier="steam_proton" title="Battle.net Login"><action name="UnMaximize" /></windowRule>' /defaults/labwc.xml && \
-  echo "**** add heroic, xodus nexus, battle.net and the ea app to the openbox menus ****" && \
+  echo "**** add heroic, xodus nexus, battle.net and the ea app to the right-click menus ****" && \
   for menu in /defaults/menu.xml /defaults/menu_wayland.xml; do \
     sed -i 's|</menu>|<item label="Heroic" icon="/usr/share/icons/hicolor/48x48/apps/heroic.png"><action name="Execute"><command>/usr/bin/wrapped-heroic</command></action></item>\n</menu>|' "$menu" && \
     grep -q wrapped-heroic "$menu" || exit 1; \
@@ -178,6 +171,11 @@ RUN \
   done && \
   test -f /opt/battlenet/battlenet.png && \
   test -f /opt/eaapp/eaapp.png && \
+  echo "**** start the launchers when selkies drops the autostart ****" && \
+  for startwm in /defaults/startwm.sh /defaults/startwm_wayland.sh; do \
+    sed -i 's|^exec sleep infinity$|/usr/local/bin/library-autostart-check \&\n&|' "$startwm" && \
+    grep -q '^/usr/local/bin/library-autostart-check &$' "$startwm" || exit 1; \
+  done && \
   echo "**** resolve game sessions' Steam paths ****" && \
   # Sessions mount the shared Steam home at /home/retro, and Steam records
   # absolute paths (~/.steam/steam, library folders); see init-steam-home.

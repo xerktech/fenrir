@@ -185,20 +185,36 @@ paths:
     (`--appimage-extract` leaves 0700 root dirs) and fails if any entry is not.
   - The wrapper runs Nexus on X11 via the desktop's rootless Xwayland: under Wayland its sign-in
     window (created hidden, shown on `ready-to-show`) never appeared and sign-in hung (XERK-2287).
-    labwc's children get `DISPLAY=:0`; `kubectl exec` and startwm carry a dead `:1`.
-  - `wrapped-steam` (the labwc autostart hook) starts it beside Heroic, unless `xodus-nexus.bin`
+    What the desktop starts gets `DISPLAY=:0`; `kubectl exec` carries a dead `:1`.
+  - `wrapped-steam` (the desktop's autostart hook) starts it beside Heroic, unless `xodus-nexus.bin`
     already runs. Tests: `TestWrappedSteamKeepsRunningNexus`.
-  - The Library's selkies-desktop menu lists only `.desktop` files; labwc's right-click menu is
-    the openbox `menu.xml`, so ship both.
-  - labwc loads an absolute icon path only if it ends in `.png`/`.svg`/`.xpm`, so the menus
-    point at a copy of `.DirIcon` in `/usr/share/pixmaps`, outside the dir the updater replaces.
+  - The start menu lists only `.desktop` files; the right-click menu is the openbox-format
+    `/defaults/menu*.xml`, so ship both.
+  - The menus' icon is a `.png` copy of `.DirIcon` in `/usr/share/pixmaps`, outside the dir the
+    updater replaces.
 - Battle.net (`/usr/bin/battlenet`, `init-battlenet`) is in `.claude/rules/battlenet.md`.
 - The EA app (`/usr/bin/eaapp`, `init-eaapp`) is in `.claude/rules/eaapp.md`.
-- linuxserver's `init-selkies-config` copies the default `menu.xml` into the home only when it
-  has none, then restores its own `menu.xml.bak` of that first copy at every start: menu items
-  added later never reached an existing home (XERK-2363). `init-desktop-menu` (ordered before it
-  via its `dependencies.d`) rewrites both from the image's default each start; home edits go.
-  Tests: `images/library/init_desktop_menu_test.go`.
+- The desktop is one process, `selkies` (base ls54+, XERK-5203): web server with basic auth, Wayland
+  compositor, window manager and taskbar. There is no nginx and no labwc; it still reads openbox/labwc
+  `rc.xml` and `menu.xml`, from `~/.config/labwc` over `/etc/xdg/labwc`.
+  - `init-selkies-config` copies `/defaults/menu*.xml` to `/etc/xdg` at each start. Homes from older
+    images hold `menu.xml(.bak)`, which would hide new entries (XERK-2363), and an `rc.xml` that
+    maximizes every window (breaking Battle.net's login). `init-desktop-menu`, ordered before it,
+    deletes the menus, and that `rc.xml` by its Battle.net rule; a user's own `rc.xml` stays.
+    Tests: `images/library/init_desktop_menu_test.go`.
+  - The operator sets `SELKIES_DESKTOP=true|locked`. Unlocked, the right-click menu offers to turn
+    the taskbar off; the home remembers that, and windows then open maximized.
+  - Selkies 2.3.0 loses the autostart about 1 start in 20 (log: "everything it started exited after
+    1ms"; its child dies before exec): no launchers. `library-autostart-check`, run by
+    `/defaults/startwm*.sh`, then runs it, unless wrapped-steam's marker shows it ran. Keep the
+    `# selkies-session` line there: without it the base turns its window manager off.
+    Check a base bump by restarting `svc-selkies` ~50 times before dropping it.
+    Tests: `images/library/autostart_check_test.go`.
+  - Programs the desktop starts have `~/.local/bin` first on PATH, where `bwrap` is the base's proot
+    stand-in and always works. Probe user namespaces with `/usr/bin/bwrap`, or Heroic and Nexus
+    keep a Chromium sandbox that cannot start.
+  - Screenshots and clicks for a scratch pod: set `SELKIES_COMPUTER_USE_TOKEN`, then POST
+    `{"action":"screenshot"}` to `/api/computer-use` with it as the bearer token. Never on a real one.
 - `wrapped-steam` checks for a running Steam again under a per-pod `flock`, held until it
   execs Steam: two cold launches at once would otherwise both start Steam and Heroic.
   - No child may inherit the lock fd (`9>&-`): Heroic outlives the script, and every later cold
@@ -231,8 +247,8 @@ paths:
     - Received bytes are the only progress signal for Heroic: its store is not known to change
       while downloading. Unverified against real paused downloads (no launcher data on talos04).
     - Progress state is in memory on the leader; a new leader starts the stall clock afresh.
-    - Exclude lo from the byte counts: it carries the whole nginx↔Selkies stream, so every
-      open tab would count as progress.
+    - Exclude lo from the byte counts: it carries the desktop's own local traffic, which would
+      count as progress.
     - Received bytes count only beyond a tenth of sent bytes (`libraryStreamAckRatio`): an open
       tab's ACKs grow with its bitrate, so no fixed threshold separates them from a download.
   - A replica flushes the visit annotation only when it saw a new visit, so an older visit never
@@ -271,9 +287,10 @@ paths:
   (POST `libraryStartPath`) starts the Library.
   - Selkies calls `location.reload()` when its stream drops, so a tab left open across an idle
     shutdown would restart it at once. A plain GET or a WebSocket must never start it.
-- The pod's nginx demands basic auth (`PASSWORD` from Secret `direwolf-library-auth[-<user>]`); only the
+- Selkies demands basic auth (`PASSWORD` from Secret `direwolf-library-auth[-<user>]`); only the
   operator's proxy adds it. k8x's flannel does not enforce the chart's NetworkPolicy, so this
-  password is the pod's real protection. Selkies itself binds localhost, behind nginx.
+  password is the pod's real protection: Selkies listens on every interface. Only `/api/status`
+  (streaming modes) answers without it.
 - The page is trusted only from `--library-trusted-proxies` (the Ingress behind Authentik).
 - Every page request must also carry `X-Direwolf-Proxy-Secret` (`--library-proxy-secret-file`,
   >= 32 bytes, required with `--library-port`). On k8x the proxy is Authentik's outpost, a pod, so
