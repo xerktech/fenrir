@@ -1,0 +1,31 @@
+--- a/proot-apps/proot-bwrap
++++ b/proot-apps/proot-bwrap
+@@ -744,9 +744,12 @@
+     read(root + "/etc/ld.so.conf")
+     for tuple_ in ("x86_64-linux-gnu", "i386-linux-gnu"):
+         for prefix in ("/lib", "/usr/lib"):
+-            path = os.path.join(prefix, tuple_)
+-            if path not in dirs:
+-                dirs.append(path)
++            # libpulse finds libpulsecommon by an absolute RUNPATH, which the
++            # dynamic loader would follow on the host (XERK-5083).
++            for path in (os.path.join(prefix, tuple_),
++                         os.path.join(prefix, tuple_, "pulseaudio")):
++                if path not in dirs:
++                    dirs.append(path)
+     for path in ("/lib", "/usr/lib", "/usr/local/lib"):
+         if path not in dirs:
+             dirs.append(path)
+@@ -867,6 +870,12 @@
+         search.extend(p for p in aliases.split(":") if p and p not in search)
+     search.extend(p for p in ld_so_conf_dirs(root.path) if p not in search)
+     library_path = ":".join(root.path + p for p in search)
++    # The Steam client ships newer copies of some runtime libraries (SDL3)
++    # beside itself and finds them by an $ORIGIN RUNPATH, which beats the
++    # ld.so cache but not the LD_LIBRARY_PATH standing in for it (XERK-5083).
++    program = command[i + 1] if i + 1 < len(command) else ""
++    if program.endswith("/steamrt64/steam"):
++        library_path = os.path.dirname(program) + ":" + library_path
+     out.extend(["--set-ld-library-path", library_path])
+     out.extend(merge_preload_modules(modules, root, tokens))
+     out.append("--ld-preload=" + fakechroot_preload(root, libraries))

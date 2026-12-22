@@ -48,7 +48,8 @@ rm -f "${CEF_FLAGS[@]}"
 
 # 64 and 32 bit input interposers and fake udev for gamepads
 STEAM_PRELOAD="/usr/lib/selkies_input_interposer.so:/usr/lib/libudev.so.1.0.0-fake:/usr/lib/selkies_input_interposer_32.so:/usr/lib/libudev.so.1.0.0-fake_32"
-PROOT_BWRAP="${HOME}/.local/bin/proot-bwrap"
+# The image's root-owned copy, not the user-writable one in the home.
+PROOT_BWRAP=/proot-apps/proot-bwrap
 STEAM_ARGS=()
 
 # Wayland check
