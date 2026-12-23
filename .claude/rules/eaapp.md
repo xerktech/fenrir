@@ -136,7 +136,7 @@ EA account was available to the session. "Open" lists what still needs one.
   EABackgroundService, cef). They hold telemetry; treat them as private.
 - Per user: `AppData\Local\Electronic Arts\EA Desktop\` (CEF, OfflineCache, cloudsync).
 
-## Live acceptance (XERK-4878, talos04, 2026-12-20; in progress)
+## Live acceptance (XERK-4878, talos04, 2026-12-20 to 2026-12-23)
 
 - Signed in at the Library (a person with EA Play); `machine.downloadinplacedir` stayed
   `Z:\games\eaapp\` after sign-in, and SWBF2's install went to
@@ -157,8 +157,14 @@ EA account was available to the session. "Open" lists what still needs one.
 - Library pod listeners after sign-in, mid-download: 127.0.0.1:3215/3216/3217 only (the EA app);
   the pod is not host-networked.
 - The sign-in survives a Library restart (`DesktopFSM[authenticated]` with no page).
-- Open: the Moonlight launch, pad, video/audio, duplicate clients, white Wine windows,
-  `/resume`, quit, and App-pod loopback while the game runs.
+- Moonlight launch on a 3090 (2026-12-23): signed in with no prompt (`user.lgin.ckld`, no
+  `DataDecryptError`), the game started by `offerIds=1035052`, and pad, video and audio worked
+  with no duplicate client or white Wine window, as the owner reported. Quitting in game
+  ended the Session.
+- The first minutes of a new GPU's first launch crackle: shader compiles drive SWBF2 past its
+  16-CPU limit (CFS-throttled in ~60% of periods), then it stops. Video stays smooth. Not a
+  defect; the caches live in the shared home.
+- Open: `/resume`, and the App pod's loopback while the game runs.
 
 ## Machine-bound sign-in (XERK-4878)
 
@@ -179,9 +185,13 @@ EA account was available to the session. "Open" lists what still needs one.
     `VEN_0000&DEV_0000` ("Wine Adapter"); a DXVK `customVendorId` doesn't reach WMI, and
     Proton's `WINE_HIDE_*_GPU` only renames a real card. There is no faking it.
   - So the Library takes a share of the same card (`--library-gpu-claim-template`, `library.md`)
-    and EA sessions are pinned to it: xerktech/ArgoCD DeviceClass `rtx-pro-6000.nvidia.com`
-    (owner exception to its no-card-selector rule). On another card they lose the sign-in.
-  - The 3090s report another device id, so a pin to "any NVIDIA" is not enough.
+    and EA sessions are pinned to one model: xerktech/ArgoCD DeviceClass `rtx-3090.nvidia.com`
+    (owner exception to its no-card-selector rule; the owner chose the 3090s over the 6000).
+    On another model they lose the sign-in.
+  - Each model has its own device id, so a pin to "any NVIDIA" is not enough. Wine reports
+    `SUBSYS_00000000` and no serial, so any card of the model should do.
+  - Moving the pin to another model signs everyone out once: the Library's first start on it
+    discards the stored login. Sign in there again, before launching a session.
   - EA's telemetry `machineId` (`boot.hardware.all`, `params.system`) moves with the key: compare
     its hash between runs to test a change without signing in. Never print it.
 - Maxima (open-source EA client, `maxima-lib/src/core/auth/hardware.rs`) lists the inputs:
@@ -195,5 +205,5 @@ EA account was available to the session. "Open" lists what still needs one.
 - Installed-games record (file + format), and SWBF2's offer id. The catalogue reads each game
   folder's `__Installer/installerdata.xml` meanwhile (`catalogue.md`); check that it lists the
   offer id `launch-eaapp` sends.
-- SWBF2 install to `Z:\games\eaapp\`, launch by offer id, anti-cheat, whether it runs under
-  Wine, and whether the Wolf pad reaches it in an App-pod session.
+- Anti-cheat on other EA titles (SWBF2 runs under Wine, launched by offer id, with the Wolf
+  pad in an App-pod session: XERK-4878).
