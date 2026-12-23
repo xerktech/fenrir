@@ -164,7 +164,10 @@ EA account was available to the session. "Open" lists what still needs one.
 - The first minutes of a new GPU's first launch crackle: shader compiles drive SWBF2 past its
   16-CPU limit (CFS-throttled in ~60% of periods), then it stops. Video stays smooth. Not a
   defect; the caches live in the shared home.
-- Open: `/resume`, and the App pod's loopback while the game runs.
+- A disconnect kept the pod 10m; `/resume` reattached the running game in the same pod; quitting
+  in game ended the Session (app exit 0). Owner-confirmed and in the operator log (2026-12-23).
+- The App pod is on the pod network (10.244.x, not the node's 10.10.10.34), so the EA app's
+  127.0.0.1 listeners stay in its own network namespace, off talos04's loopback.
 
 ## Machine-bound sign-in (XERK-4878)
 
